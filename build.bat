@@ -1,7 +1,7 @@
 @echo off
 setlocal
 cd /d "%~dp0"
-echo === RMP Assistant: build ===
+echo === RMRP Assistant: build ===
 
 where py >nul 2>nul
 if errorlevel 1 goto :nopython
@@ -22,11 +22,11 @@ if errorlevel 1 goto :fail
 if exist build rmdir /s /q build
 if exist dist rmdir /s /q dist
 
-pyinstaller --noconfirm --clean --windowed --name RMPAssistant --icon app.ico --add-data "app.ico;." --hidden-import speech_recognition --hidden-import pyttsx3 --hidden-import pyttsx3.drivers --hidden-import pyttsx3.drivers.sapi5 --hidden-import win32com.client --hidden-import keyring.backends.Windows main.py
+pyinstaller --noconfirm --clean --windowed --exclude-module tkinter --exclude-module unittest --name RMRPAssistant --icon app.ico --add-data "app.ico;." --hidden-import speech_recognition --hidden-import pyttsx3 --hidden-import pyttsx3.drivers --hidden-import pyttsx3.drivers.sapi5 --hidden-import win32com.client --hidden-import keyring.backends.Windows main.py
 if errorlevel 1 goto :fail
 
 echo.
-echo Done: dist\RMPAssistant\RMPAssistant.exe
+echo Done: dist\RMRPAssistant\RMRPAssistant.exe
 
 for /f "tokens=3 delims= " %%v in ('findstr /b "APP_VERSION" main.py') do set "APPVER=%%~v"
 set "ISCC="
@@ -43,14 +43,14 @@ if defined ISCC goto :haveiscc
 
 echo.
 echo [!] Inno Setup not found. Download it from https://jrsoftware.org/isdl.php , install it and run build.bat again
-echo     to get RMPAssistant_Setup.exe. Meanwhile you can run dist\RMPAssistant\RMPAssistant.exe
+echo     to get RMRPAssistant_Setup.exe. Meanwhile you can run dist\RMRPAssistant\RMRPAssistant.exe
 pause
 exit /b 0
 
 :haveiscc
 "%ISCC%" /DAppVersion=%APPVER% installer.iss
 if errorlevel 1 goto :fail
-echo Installer: installer_output\RMPAssistant_Setup.exe
+echo Installer: installer_output\RMRPAssistant_Setup.exe
 pause
 exit /b 0
 

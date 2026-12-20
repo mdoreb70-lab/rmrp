@@ -1,4 +1,4 @@
-# RMP Assistant 2.2 — Windows
+# RMRP Assistant 2.2 — Windows
 
 AI-помощник по правилам RMRP, сервер «Патрики»: тёмная/светлая тема, чат с историей и потоковым ответом, умный поиск по базе, мини-режим для игры.
 
@@ -6,10 +6,10 @@ AI-помощник по правилам RMRP, сервер «Патрики»:
 1. Python 3.11 или 3.12 (python.org, галочка «Add to PATH»).
 2. Inno Setup 6: https://jrsoftware.org/isdl.php
 3. Дважды кликни `build.bat`.
-4. Установщик: `installer_output\RMPAssistant_Setup.exe` (права администратора не нужны). Inno Setup `build.bat` пробует поставить сам через winget.
-5. Без Python на ПК: загрузи проект в GitHub и запусти Actions → Build installer. Готовый `RMPAssistant_Setup.exe` появится в Artifacts.
+4. Установщик: `installer_output\RMRPAssistant_Setup.exe` (права администратора не нужны). Inno Setup `build.bat` пробует поставить сам через winget.
+5. Без Python на ПК: загрузи проект в GitHub и запусти Actions → Build installer. Готовый `RMRPAssistant_Setup.exe` появится в Artifacts.
 6. Картинки и иконку мастера установки пересоздаёт `installer_assets\make_wizard_images.py` (нужен Pillow).
-Без Inno Setup соберётся портативная версия `dist\RMPAssistant\RMPAssistant.exe`.
+Без Inno Setup соберётся портативная версия `dist\RMRPAssistant\RMRPAssistant.exe`.
 
 ## Запуск из исходников
 ```powershell

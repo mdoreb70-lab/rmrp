@@ -20,7 +20,7 @@ jobs:
           pip install -r requirements-voice.txt || echo voice modules skipped
       - name: Build app
         shell: cmd
-        run: pyinstaller --noconfirm --clean --windowed --name RMPAssistant --icon app.ico --add-data "app.ico;." --hidden-import speech_recognition --hidden-import pyttsx3 --hidden-import pyttsx3.drivers --hidden-import pyttsx3.drivers.sapi5 --hidden-import win32com.client --hidden-import keyring.backends.Windows main.py
+        run: pyinstaller --noconfirm --clean --windowed --exclude-module tkinter --exclude-module unittest --name RMRPAssistant --icon app.ico --add-data "app.ico;." --hidden-import speech_recognition --hidden-import pyttsx3 --hidden-import pyttsx3.drivers --hidden-import pyttsx3.drivers.sapi5 --hidden-import win32com.client --hidden-import keyring.backends.Windows main.py
       - name: Build installer
         shell: pwsh
         run: |
@@ -30,8 +30,8 @@ jobs:
           & $iscc "/DAppVersion=$ver" installer.iss
       - uses: actions/upload-artifact@v4
         with:
-          name: RMPAssistant_Setup
-          path: installer_output/RMPAssistant_Setup.exe
+          name: RMRPAssistant_Setup
+          path: installer_output/RMRPAssistant_Setup.exe
       - name: Publish release
         shell: pwsh
         env:
@@ -39,4 +39,4 @@ jobs:
         run: |
           $ver = ((Select-String -Path main.py -Pattern '^APP_VERSION\s*=\s*"(.+)"').Matches[0].Groups[1].Value)
           gh release delete latest --yes --cleanup-tag 2>$null
-          gh release create latest installer_output/RMPAssistant_Setup.exe --title "RMP Assistant $ver" --notes "Windows installer. Download RMPAssistant_Setup.exe and run it." --latest
+          gh release create latest installer_output/RMRPAssistant_Setup.exe --title "RMRP Assistant $ver" --notes "Windows installer. Download RMRPAssistant_Setup.exe and run it." --latest

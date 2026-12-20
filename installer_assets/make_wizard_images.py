@@ -27,9 +27,12 @@ def make_icon():
         t = y / N; gd.line([(0, y), (N, y)], fill=tuple(int(c1[i] + (c2[i] - c1[i]) * t) for i in range(3)) + (255,))
     mask = Image.new("L", (N, N), 0); ImageDraw.Draw(mask).rounded_rectangle([0, 0, N - 1, N - 1], radius=int(N * 0.23), fill=255)
     tile.paste(grad, (0, 0), mask)
-    d = ImageDraw.Draw(tile); f = font(FONTS, int(N * 0.40))
-    box = d.textbbox((0, 0), "RMP", font=f)
-    d.text(((N - (box[2] - box[0])) / 2 - box[0], (N - (box[3] - box[1])) / 2 - box[1]), "RMP", font=f, fill=(255, 255, 255))
+    d = ImageDraw.Draw(tile); size = int(N * 0.40)
+    while True:                                           # подгоняем шрифт, чтобы RMRP влезало с полями
+        f = font(FONTS, size); box = d.textbbox((0, 0), "RMRP", font=f)
+        if box[2] - box[0] <= N * 0.76 or size < 40: break
+        size -= 8
+    d.text(((N - (box[2] - box[0])) / 2 - box[0], (N - (box[3] - box[1])) / 2 - box[1]), "RMRP", font=f, fill=(255, 255, 255))
     return tile
 
 
@@ -49,7 +52,7 @@ def large(w, h):
     s = int(w * 0.46 * k); ic = icon(s)
     im.paste(ic, (int(w * 0.14 * k), int(h * 0.10 * k)), ic)
     x = int(w * 0.14 * k)
-    d.text((x, int(h * 0.36 * k)), "RMP", font=font(FONTS, int(w * 0.17 * k)), fill=TEXT)
+    d.text((x, int(h * 0.36 * k)), "RMRP", font=font(FONTS, int(w * 0.17 * k)), fill=TEXT)
     d.text((x, int(h * 0.36 * k) + int(w * 0.19 * k)), "Assistant", font=font(FONTS, int(w * 0.17 * k)), fill=TEXT)
     d.rectangle([x, int(h * 0.60 * k), x + int(w * 0.14 * k), int(h * 0.60 * k) + 2 * k], fill=ACCENT)
     f = font(FONTS_R, int(w * 0.082 * k))

@@ -1,21 +1,21 @@
-﻿#define AppName "RMP Assistant"
+﻿#define AppName "RMRP Assistant"
 #ifndef AppVersion
-  #define AppVersion "2.2.0"
+  #define AppVersion "2.3.0"
 #endif
-#define AppExe "RMPAssistant.exe"
+#define AppExe "RMRPAssistant.exe"
 
 [Setup]
 AppId={{B7C1E5A2-4D1F-4C8E-9A57-3F2D8E6A1C42}
 AppName={#AppName}
 AppVersion={#AppVersion}
 AppVerName={#AppName} {#AppVersion}
-AppPublisher=RMP Assistant
+AppPublisher=RMRP Assistant
 VersionInfoVersion={#AppVersion}
 VersionInfoDescription=Установщик {#AppName}
 DefaultDirName={autopf}\{#AppName}
 DefaultGroupName={#AppName}
 OutputDir=installer_output
-OutputBaseFilename=RMPAssistant_Setup
+OutputBaseFilename=RMRPAssistant_Setup
 SetupIconFile=app.ico
 UninstallDisplayIcon={app}\{#AppExe}
 UninstallDisplayName={#AppName}
@@ -44,12 +44,19 @@ WelcomeLabel2=Помощник по правилам RMRP, сервер «Пат
 FinishedHeadingLabel=Готово
 FinishedLabel={#AppName} установлен.%n%nДальше: открой «Настройки», вставь API-ключ и загрузи правила кнопкой «Загрузить правила RMRP».
 
+[InstallDelete]
+; Чистим следы прежнего названия при обновлении поверх старой версии
+Type: files; Name: "{app}\RMPAssistant.exe"
+Type: files; Name: "{autodesktop}\RMP Assistant.lnk"
+Type: files; Name: "{autoprograms}\RMP Assistant.lnk"
+Type: files; Name: "{userstartup}\RMP Assistant.lnk"
+
 [Tasks]
 Name: "desktopicon"; Description: "Создать ярлык на рабочем столе"; Flags: checkedonce
 Name: "autostart"; Description: "Запускать вместе с Windows"; Flags: unchecked
 
 [Files]
-Source: "dist\RMPAssistant\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
+Source: "dist\RMRPAssistant\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
 
 [Icons]
 Name: "{autoprograms}\{#AppName}"; Filename: "{app}\{#AppExe}"
