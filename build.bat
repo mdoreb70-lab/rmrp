@@ -1,0 +1,70 @@
+@echo off
+setlocal
+cd /d "%~dp0"
+echo === RMP Assistant: build ===
+
+where py >nul 2>nul
+if errorlevel 1 goto :nopython
+
+if not exist .venv py -3 -m venv .venv
+call .venv\Scripts\activate.bat
+
+python -m pip install --upgrade pip
+pip install -r requirements.txt
+if errorlevel 1 goto :fail
+pip install -r requirements-voice.txt
+if errorlevel 1 echo [!] Voice modules were not installed - the app will be built without voice.
+pip install pyinstaller
+if errorlevel 1 goto :fail
+
+if exist build rmdir /s /q build
+if exist dist rmdir /s /q dist
+
+pyinstaller --noconfirm --clean --windowed --name RMPAssistant --icon app.ico --add-data "app.ico;." --hidden-import speech_recognition --hidden-import pyttsx3 --hidden-import pyttsx3.drivers --hidden-import pyttsx3.drivers.sapi5 --hidden-import win32com.client --hidden-import keyring.backends.Windows main.py
+if errorlevel 1 goto :fail
+
+echo.
+echo Done: dist\RMPAssistant\RMPAssistant.exe
+
+for /f "tokens=3 delims= " %%v in ('findstr /b "APP_VERSION" main.py') do set "APPVER=%%~v"
+set "ISCC="
+set "ISCC_PF86=%ProgramFiles(x86)%\Inno Setup 6\ISCC.exe"
+set "ISCC_PF=%ProgramFiles%\Inno Setup 6\ISCC.exe"
+set "ISCC_USER=%LOCALAPPDATA%\Programs\Inno Setup 6\ISCC.exe"
+call :findiscc
+if defined ISCC goto :haveiscc
+
+echo Inno Setup not found, trying to install it with winget...
+winget install -e --id JRSoftware.InnoSetup --silent --accept-package-agreements --accept-source-agreements >nul 2>nul
+call :findiscc
+if defined ISCC goto :haveiscc
+
+echo.
+echo [!] Inno Setup not found. Download it from https://jrsoftware.org/isdl.php , install it and run build.bat again
+echo     to get RMPAssistant_Setup.exe. Meanwhile you can run dist\RMPAssistant\RMPAssistant.exe
+pause
+exit /b 0
+
+:haveiscc
+"%ISCC%" /DAppVersion=%APPVER% installer.iss
+if errorlevel 1 goto :fail
+echo Installer: installer_output\RMPAssistant_Setup.exe
+pause
+exit /b 0
+
+:findiscc
+if exist "%ISCC_PF86%" set "ISCC=%ISCC_PF86%"
+if exist "%ISCC_PF%" set "ISCC=%ISCC_PF%"
+if exist "%ISCC_USER%" set "ISCC=%ISCC_USER%"
+exit /b 0
+
+:nopython
+echo Python not found. Install Python 3.11 or 3.12 from python.org and tick "Add to PATH".
+pause
+exit /b 1
+
+:fail
+echo.
+echo [X] Build failed. Copy the text above and send it to me.
+pause
+exit /b 1
