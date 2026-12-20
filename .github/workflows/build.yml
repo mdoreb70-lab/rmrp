@@ -3,6 +3,8 @@ on:
   workflow_dispatch:
   push:
     branches: [main, master]
+permissions:
+  contents: write
 jobs:
   windows:
     runs-on: windows-latest
@@ -30,3 +32,11 @@ jobs:
         with:
           name: RMPAssistant_Setup
           path: installer_output/RMPAssistant_Setup.exe
+      - name: Publish release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ver = ((Select-String -Path main.py -Pattern '^APP_VERSION\s*=\s*"(.+)"').Matches[0].Groups[1].Value)
+          gh release delete latest --yes --cleanup-tag 2>$null
+          gh release create latest installer_output/RMPAssistant_Setup.exe --title "RMP Assistant $ver" --notes "Windows installer. Download RMPAssistant_Setup.exe and run it." --latest
