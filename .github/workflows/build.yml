@@ -2,7 +2,7 @@ name: Build installer
 on:
   workflow_dispatch:
   push:
-    tags: ["v*"]
+    branches: [main, master]
 jobs:
   windows:
     runs-on: windows-latest

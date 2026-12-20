@@ -5,13 +5,15 @@ echo === RMP Assistant: build ===
 
 where py >nul 2>nul
 if errorlevel 1 goto :nopython
+echo Python not found. Trying to install Python 3.12 with winget...
+winget install -e --id Python.Python.3.12 --silent --accept-package-agreements --accept-source-agreements
+echo.
+echo If the install finished, CLOSE this window and run build.bat again (Windows needs a new window to see Python).
+echo If winget is missing, install Python 3.12 from https://www.python.org/downloads/ and tick "Add python.exe to PATH".
+pause
+exit /b 1
 
-if not exist .venv py -3 -m venv .venv
-call .venv\Scripts\activate.bat
-
-python -m pip install --upgrade pip
-pip install -r requirements.txt
-if errorlevel 1 goto :fail
+:fail
 pip install -r requirements-voice.txt
 if errorlevel 1 echo [!] Voice modules were not installed - the app will be built without voice.
 pip install pyinstaller
