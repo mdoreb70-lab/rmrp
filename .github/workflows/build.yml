@@ -20,7 +20,17 @@ jobs:
           pip install -r requirements-voice.txt || echo voice modules skipped
       - name: Build app
         shell: cmd
-        run: pyinstaller --noconfirm --clean --windowed --exclude-module tkinter --exclude-module unittest --name RMRPAssistant --icon app.ico --add-data "app.ico;." --hidden-import speech_recognition --hidden-import pyttsx3 --hidden-import pyttsx3.drivers --hidden-import pyttsx3.drivers.sapi5 --hidden-import win32com.client --hidden-import keyring.backends.Windows main.py
+        run: pyinstaller --noconfirm --clean --windowed --exclude-module tkinter --exclude-module unittest --name RMRPAssistant --icon app.ico --add-data "app.ico;." --collect-all vosk --collect-all sounddevice --collect-all _sounddevice_data --hidden-import pyttsx3 --hidden-import pyttsx3.drivers --hidden-import pyttsx3.drivers.sapi5 --hidden-import win32com.client --hidden-import keyring.backends.Windows main.py
+      - name: Smoke test (built app)
+        shell: pwsh
+        run: |
+          $p = Start-Process -FilePath "dist\RMRPAssistant\RMRPAssistant.exe" -ArgumentList "--selftest" -PassThru
+          $p.WaitForExit()
+          if (Test-Path dist\RMRPAssistant\selftest.txt) { Get-Content dist\RMRPAssistant\selftest.txt }
+          if ($p.ExitCode -ne 0) { throw "selftest failed, exit code $($p.ExitCode)" }
+      - name: Remove selftest output
+        shell: pwsh
+        run: Remove-Item dist\RMRPAssistant\selftest.txt -ErrorAction SilentlyContinue
       - name: Build installer
         shell: pwsh
         run: |
@@ -28,6 +38,19 @@ jobs:
           if (-not $iscc) { choco install innosetup -y --no-progress; $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" }
           $ver = ((Select-String -Path main.py -Pattern '^APP_VERSION\s*=\s*"(.+)"').Matches[0].Groups[1].Value)
           & $iscc "/DAppVersion=$ver" installer.iss
+      - name: "Smoke test (installer, clean install and relaunch)"
+        shell: pwsh
+        run: |
+          $dir = Join-Path $env:RUNNER_TEMP "rmrp_install"
+          $p = Start-Process -FilePath "installer_output\RMRPAssistant_Setup.exe" -ArgumentList "/VERYSILENT","/SUPPRESSMSGBOXES","/NORESTART","/DIR=$dir","/TASKS=","/relaunch=1" -PassThru
+          $p.WaitForExit()
+          if ($p.ExitCode -ne 0) { throw "installer exit code $($p.ExitCode)" }
+          if (-not (Test-Path "$dir\RMRPAssistant.exe")) { throw "installed exe not found" }
+          Start-Sleep -Seconds 12
+          $app = Get-Process -Name RMRPAssistant -ErrorAction SilentlyContinue
+          if (-not $app) { throw "app did not stay running after install with /relaunch=1" }
+          $app | Stop-Process -Force
+          Write-Host "installer OK, app started and stayed running"
       - uses: actions/upload-artifact@v4
         with:
           name: RMRPAssistant_Setup

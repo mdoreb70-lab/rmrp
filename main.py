@@ -1,12 +1,12 @@
-import sys, os, json, sqlite3, html, re, time, ipaddress, socket, hashlib, tempfile
+import sys, os, json, sqlite3, html, re, time, ipaddress, socket, hashlib, tempfile, subprocess, shutil
 from contextlib import contextmanager
 from datetime import datetime, timedelta
 from html.parser import HTMLParser
 from pathlib import Path
 from string import Template
 from urllib.parse import urlparse, urljoin
-from PySide6.QtCore import Qt, QThread, Signal, QTimer, QLockFile, QByteArray, QAbstractNativeEventFilter, QSize, QEvent, QRect
-from PySide6.QtGui import QKeySequence, QShortcut, QAction, QIcon, QPixmap, QPainter, QGuiApplication, QColor, QFont, QFontMetrics, QPen
+from PySide6.QtCore import Qt, QThread, Signal, QTimer, QLockFile, QByteArray, QAbstractNativeEventFilter, QSize, QEvent, QRect, QUrl
+from PySide6.QtGui import QDesktopServices, QKeySequence, QShortcut, QAction, QIcon, QPixmap, QPainter, QGuiApplication, QColor, QFont, QFontMetrics, QPen
 from PySide6.QtSvg import QSvgRenderer
 from PySide6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout, QLabel,
@@ -22,9 +22,10 @@ def resource_path(name):
     return base / name
 
 
-APP_VERSION = "2.3.0"
+APP_VERSION = "2.4.0"
 APP_DIR = Path(os.getenv("APPDATA", str(Path.home()))) / "RMPAssistant"
 APP_DIR.mkdir(parents=True, exist_ok=True)
+MODELS_DIR = APP_DIR / "models"
 DB_PATH = APP_DIR / "rules.db"
 CONFIG_PATH = APP_DIR / "config.json"
 KEYRING_SERVICE = "RMPAssistant"
@@ -157,7 +158,7 @@ def default_config():
     return {"api_key": "", "base_url": "https://api.openai.com/v1", "model": "gpt-4o-mini",
             "always_on_top": True, "voice_reply": False, "max_context_chars": 24000,
             "search_top_k": 8, "history_messages": 4, "theme": "dark", "mini_opacity": 92,
-            "global_hotkey": True, "auto_update_days": 7, "cfg_ver": 3, "last_sync": "", "update_snooze": "",
+            "global_hotkey": True, "auto_update_days": 7, "cfg_ver": 3, "voice_model": "small", "check_updates": True, "update_checked": 0, "update_info": None, "update_pending": "", "last_sync": "", "update_snooze": "",
             "consent_host": "", "answer_mode": DEFAULT_MODE, "quick_questions": list(DEFAULT_QUICK)}
 
 
@@ -485,6 +486,9 @@ QPushButton#iconbtn[rec="true"]:hover { background:$err; }
 QPushButton#nav { background:transparent; color:$muted; text-align:left; padding:9px 12px; font-weight:500; border-radius:8px; }
 QPushButton#nav:hover { background:$surface2; color:$text; }
 QPushButton#nav:checked { background:$accent_dim; color:$text; }
+QPushButton#update { background:$accent; color:$onaccent; border-radius:8px; padding:9px 12px; font-weight:600; }
+QPushButton#update:hover { background:$accent_h; }
+QPushButton#update:disabled { background:$surface2; color:$muted; }
 QPushButton#send { background:$accent; border-radius:18px; padding:0; }
 QPushButton#send:hover { background:$accent_h; }
 QPushButton#send[stop="true"] { background:$err; }
@@ -849,60 +853,185 @@ class FetchWorker(QThread):
         self.done.emit(res)
 
 
-class VoiceWorker(QThread):
-    """Диктовка: слушает, пока не нажмут микрофон ещё раз. Каждая фраза сразу уходит в поле ввода."""
-    ready = Signal()
-    phrase = Signal(str)
-    failed = Signal(str)
-    IDLE_STOP = 45          # секунд тишины, после которых микрофон выключается сам
+VOSK_MODELS = {   # ключ: (папка модели, ссылка, подпись размера)
+    "small": ("vosk-model-small-ru-0.22", "https://alphacephei.com/vosk/models/vosk-model-small-ru-0.22.zip", "45 МБ"),
+    "big": ("vosk-model-ru-0.42", "https://alphacephei.com/vosk/models/vosk-model-ru-0.42.zip", "1,8 ГБ"),
+}
+MAX_UNPACKED = 12 * 1024 ** 3
+MODEL_BYTES = {"small": 45 * 10 ** 6, "big": 1_800 * 10 ** 6}      # примерный размер загрузки
 
-    def __init__(self):
+
+def model_dir(key):
+    return MODELS_DIR / VOSK_MODELS.get(key, VOSK_MODELS["small"])[0]
+
+
+def model_installed(key):
+    p = model_dir(key)
+    return (p / "am").exists() or (p / "conf").exists()
+
+
+def safe_extract(zf, dest, cancel=None):
+    """Распаковка архива без выхода за пределы папки и без «бомб» по размеру."""
+    dest = Path(dest).resolve(); dest.mkdir(parents=True, exist_ok=True)
+    if sum(i.file_size for i in zf.infolist()) > MAX_UNPACKED:
+        raise RuntimeError("Архив слишком большой")
+    for info in zf.infolist():
+        target = (dest / info.filename).resolve()
+        if target != dest and dest not in target.parents:
+            raise RuntimeError("Небезопасный архив")
+    for info in zf.infolist():
+        if cancel and cancel(): raise RuntimeError("cancelled")
+        zf.extract(info, dest)
+
+
+def ascii_path(p):
+    """Vosk на Windows не открывает модели в папках с русскими буквами (например, в профиле «Иван»): берём короткий путь."""
+    p = str(p)
+    if p.isascii() or sys.platform != "win32":
+        return p
+    try:
+        import ctypes
+        buf = ctypes.create_unicode_buffer(1024)
+        if ctypes.windll.kernel32.GetShortPathNameW(p, buf, 1024) and buf.value.isascii():
+            return buf.value
+    except Exception:
+        pass
+    return p
+
+
+def compose_dictation(base, final, partial):
+    """Собирает текст поля при диктовке: то, что было, плюс сказанное (готовое и ещё распознаваемое)."""
+    spoken = " ".join(x for x in (final.strip(), partial.strip()) if x)
+    base = base.rstrip()
+    if spoken and (not base or base[-1] in ".!?"):
+        spoken = spoken[0].upper() + spoken[1:]
+    return (base + " " + spoken).strip() if spoken else base
+
+
+class ModelDownloadWorker(QThread):
+    progress = Signal(int)
+    done = Signal(str)          # "" — успех, иначе текст ошибки
+
+    def __init__(self, key):
+        super().__init__(); self.key = key; self._cancel = False
+
+    def cancel(self):
+        self._cancel = True
+
+    def run(self):
+        import requests, zipfile, shutil
+        name, url, _ = VOSK_MODELS[self.key]
+        part, tmp = MODELS_DIR / (name + ".zip.part"), MODELS_DIR / (name + ".tmp")
+        try:
+            MODELS_DIR.mkdir(parents=True, exist_ok=True)
+            shutil.rmtree(tmp, ignore_errors=True)
+            if shutil.disk_usage(MODELS_DIR).free < MODEL_BYTES[self.key] * 3:
+                raise RuntimeError("Не хватает места на диске (нужно примерно в три раза больше размера модели).")
+            with requests.get(url, stream=True, timeout=(10, 60)) as r:
+                r.raise_for_status()
+                total = int(r.headers.get("Content-Length") or 0); got = last = 0
+                with open(part, "wb") as f:
+                    for chunk in r.iter_content(1 << 20):
+                        if self._cancel: raise RuntimeError("cancelled")
+                        f.write(chunk); got += len(chunk)
+                        if total and int(got * 100 / total) != last:
+                            last = int(got * 100 / total); self.progress.emit(min(99, last))
+            if total and got != total:
+                raise RuntimeError("Файл скачан не полностью. Повтори загрузку.")
+            with zipfile.ZipFile(part) as zf:
+                if zf.testzip() is not None:
+                    raise RuntimeError("Архив повреждён. Повтори загрузку.")
+                safe_extract(zf, tmp, lambda: self._cancel)
+            dirs = [d for d in tmp.iterdir() if d.is_dir()]
+            src = dirs[0] if len(dirs) == 1 else tmp
+            if not ((src / "am").exists() or (src / "conf").exists()):
+                raise RuntimeError("В архиве нет модели распознавания.")
+            final = model_dir(self.key)
+            shutil.rmtree(final, ignore_errors=True)
+            for attempt in range(4):                           # антивирус может ненадолго держать файлы
+                try:
+                    src.rename(final); break
+                except OSError:
+                    if attempt == 3: raise
+                    time.sleep(0.7)
+            self.done.emit("")
+        except Exception as e:
+            self.done.emit("cancelled" if self._cancel else scrub(e))
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+            try: part.unlink()
+            except OSError: pass
+
+
+_VOSK_MODELS = {}
+
+
+class VoiceWorker(QThread):
+    """Диктовка без интернета (Vosk): слова появляются по мере речи, пока не нажмут микрофон ещё раз."""
+    ready = Signal()
+    partial = Signal(str)
+    final = Signal(str)
+    failed = Signal(str)
+    IDLE_STOP = 45          # секунд без речи, после которых микрофон выключается сам
+
+    def __init__(self, path):
         super().__init__()
         import threading
-        self._stop = threading.Event()
+        self.path = str(path); self._stop = threading.Event()
 
     def stop(self):
         self._stop.set()
 
     def run(self):
-        import queue, threading
+        import queue
         try:
-            import speech_recognition as sr
-        except ImportError:
-            self.failed.emit("import"); return
-        rec = sr.Recognizer(); rec.pause_threshold = 0.9; rec.dynamic_energy_threshold = True
-        q, worker = queue.Queue(), None
-
-        def recognize():            # отдельный поток: распознавание не мешает слушать следующую фразу
-            while True:
-                audio = q.get()
-                if audio is None: return
-                try:
-                    text = rec.recognize_google(audio, language="ru-RU")
-                except sr.UnknownValueError:
-                    continue
-                except Exception as e:
-                    self.failed.emit(str(e)); self._stop.set(); return
-                if text: self.phrase.emit(text)
-
+            import vosk, sounddevice as sd
+        except Exception as e:
+            self.failed.emit("import:" + str(e)); return
         try:
-            with sr.Microphone() as src:
-                rec.adjust_for_ambient_noise(src, duration=0.3)
-                worker = threading.Thread(target=recognize, daemon=True); worker.start()
+            vosk.SetLogLevel(-1)
+            model = _VOSK_MODELS.get(self.path)
+            if model is None:
+                model = _VOSK_MODELS[self.path] = vosk.Model(ascii_path(self.path))
+        except Exception as e:
+            self.failed.emit("model:" + str(e)); return
+        q = queue.Queue()
+        try:
+            try:
+                sd.check_input_settings(samplerate=16000, channels=1, dtype="int16"); rate = 16000
+            except Exception:
+                rate = int(sd.query_devices(None, "input")["default_samplerate"])
+            rec = vosk.KaldiRecognizer(model, rate)
+            last_partial, last_activity = "", time.monotonic()
+
+            def feed(data):
+                nonlocal last_partial, last_activity
+                if rec.AcceptWaveform(data):
+                    text = json.loads(rec.Result()).get("text", "").strip()
+                    if text: self.final.emit(text); last_activity = time.monotonic()
+                    elif last_partial: self.partial.emit("")       # убрать «хвост», который не подтвердился
+                    last_partial = ""
+                else:
+                    p = json.loads(rec.PartialResult()).get("partial", "").strip()
+                    if p != last_partial:
+                        last_partial = p; self.partial.emit(p)
+                        if p: last_activity = time.monotonic()
+
+            with sd.RawInputStream(samplerate=rate, blocksize=int(rate * 0.1), dtype="int16", channels=1,
+                                   callback=lambda indata, frames, t, status: q.put(bytes(indata))) as stream:
                 self.ready.emit()
-                last = time.monotonic()
                 while not self._stop.is_set():
                     try:
-                        audio = rec.listen(src, timeout=1, phrase_time_limit=20)
-                    except sr.WaitTimeoutError:
-                        if time.monotonic() - last > self.IDLE_STOP: break
-                        continue
-                    last = time.monotonic(); q.put(audio)
+                        feed(q.get(timeout=0.25))
+                    except queue.Empty:
+                        if not getattr(stream, "active", True): raise RuntimeError("Микрофон отключён")
+                    if time.monotonic() - last_activity > self.IDLE_STOP: break
+            while not q.empty():                              # дослушиваем то, что уже записано
+                feed(q.get_nowait())
+            text = json.loads(rec.FinalResult()).get("text", "").strip()
+            if text: self.final.emit(text)
         except Exception as e:
             self.failed.emit("mic:" + str(e))
-        finally:
-            q.put(None)
-            if worker: worker.join(8)
 
 
 class SpeakWorker(QThread):
@@ -1001,8 +1130,14 @@ class SettingsDialog(QDialog):
         self.top = QCheckBox("Поверх всех окон"); self.top.setChecked(cfg.get("always_on_top", True))
         self.hotkey = QCheckBox("Глобальная клавиша Ctrl+Shift+Space"); self.hotkey.setChecked(cfg.get("global_hotkey", True))
         self.voice = QCheckBox("Зачитывать ответы голосом"); self.voice.setChecked(cfg.get("voice_reply", False))
+        self.vmodel = QComboBox()
+        for k, (_, _, size) in VOSK_MODELS.items():
+            self.vmodel.addItem("Быстрая, " + size if k == "small" else "Точная, " + size, k)
+        self.vmodel.setCurrentIndex(max(0, self.vmodel.findData(cfg.get("voice_model", "small"))))
+        self.updates = QCheckBox("Проверять обновления при запуске"); self.updates.setChecked(cfg.get("check_updates", True))
         f.addRow("Тема", self.theme); f.addRow("Прозрачность мини-режима", self.opacity)
-        f.addRow("", self.top); f.addRow("", self.hotkey); f.addRow("", self.voice)
+        f.addRow("Модель диктовки", self.vmodel)
+        f.addRow("", self.top); f.addRow("", self.hotkey); f.addRow("", self.voice); f.addRow("", self.updates)
 
         root.addSpacing(6)
         note = QLabel("Ключ хранится в защищённом хранилище Windows. Вопросы, история и выдержки из правил отправляются выбранному API-провайдеру.")
@@ -1028,7 +1163,7 @@ class SettingsDialog(QDialog):
                 "always_on_top": self.top.isChecked(), "voice_reply": self.voice.isChecked(),
                 "global_hotkey": self.hotkey.isChecked(), "max_context_chars": self.limit.value(),
                 "search_top_k": self.topk.value(), "history_messages": self.hist.value(),
-                "auto_update_days": self.days.value(), "answer_mode": self.mode.currentData(), "theme": self.theme.currentData(),
+                "auto_update_days": self.days.value(), "answer_mode": self.mode.currentData(), "voice_model": self.vmodel.currentData(), "check_updates": self.updates.isChecked(), "theme": self.theme.currentData(),
                 "mini_opacity": self.opacity.value()}
 
 
@@ -1197,6 +1332,140 @@ class RuleDelegate(QStyledItemDelegate):
         p.restore()
 
 
+# ---------------------------------------------------------------- обновление программы
+UPDATE_REPO = "mdoreb70-lab/rmrp"
+UPDATE_API = f"https://api.github.com/repos/{UPDATE_REPO}/releases/latest"
+RELEASES_PAGE = f"https://github.com/{UPDATE_REPO}/releases/tag/latest"
+INSTALLER_NAME = "RMRPAssistant_Setup.exe"
+UPDATE_HOSTS = ("github.com", "objects.githubusercontent.com", "release-assets.githubusercontent.com", "github-releases.githubusercontent.com")
+UPDATE_PATH = f"/{UPDATE_REPO}/releases/download/"
+CHECK_EVERY = 12 * 3600
+
+
+def shutil_rmtree(p):
+    shutil.rmtree(p, ignore_errors=True)
+
+
+def parse_version(text):
+    m = re.search(r"(\d+)\.(\d+)\.(\d+)", str(text or ""))
+    return tuple(int(x) for x in m.groups()) if m else None
+
+
+def trusted_update_url(url):
+    """Обновление берётся только с https-адресов GitHub."""
+    try:
+        u = urlparse(url)
+    except ValueError:
+        return False
+    return u.scheme == "https" and (u.hostname or "").lower() in UPDATE_HOSTS and u.port in (None, 443)
+
+
+def pick_release(data):
+    """Из ответа GitHub достаёт версию и установщик. None — если подходящего релиза нет."""
+    if not isinstance(data, dict): return None
+    ver = parse_version(data.get("name")) or parse_version(data.get("tag_name"))
+    for a in data.get("assets") or []:
+        if a.get("name") != INSTALLER_NAME: continue
+        url = a.get("browser_download_url", "")
+        digest = str(a.get("digest") or "").lower()
+        ok_url = trusted_update_url(url) and urlparse(url).path.startswith(UPDATE_PATH)
+        if ver and ok_url and int(a.get("size") or 0) > 0 and re.fullmatch(r"sha256:[0-9a-f]{64}", digest):
+            return {"version": ".".join(map(str, ver)), "url": url, "size": int(a["size"]), "sha256": digest[7:]}
+    return None            # без контрольной суммы установщик не принимаем
+
+
+def fetch_release():
+    """Свежие данные последнего релиза. Возвращает (инфо | None, ошибка)."""
+    import requests
+    try:
+        r = requests.get(UPDATE_API, timeout=10, headers={"Accept": "application/vnd.github+json", "User-Agent": "RMRP-Assistant"})
+        if r.status_code == 404:
+            return None, "Релиз сейчас обновляется. Повтори через минуту."
+        if r.status_code == 403:
+            return None, "GitHub временно ограничил число проверок. Повтори позже."
+        r.raise_for_status()
+        info = pick_release(r.json())
+        return (info, "") if info else (None, "В релизе нет проверяемого установщика.")
+    except Exception as e:
+        return None, scrub(e)
+
+
+def file_ok(path, size, sha256):
+    """Размер и SHA-256 файла совпадают с данными релиза."""
+    try:
+        if os.path.getsize(path) != size: return False
+        h = hashlib.sha256()
+        with open(path, "rb") as f:
+            for chunk in iter(lambda: f.read(1 << 20), b""): h.update(chunk)
+        return h.hexdigest() == sha256
+    except OSError:
+        return False
+
+
+class UpdateCheckWorker(QThread):
+    done = Signal(dict, str)        # (релиз или {}, ошибка)
+
+    def run(self):
+        info, err = fetch_release()
+        self.done.emit(info or {}, err)
+
+
+class UpdateDownloadWorker(QThread):
+    progress = Signal(int)
+    done = Signal(str, str)         # (путь к установщику, ошибка)
+    verified = None                 # данные релиза, по которым проверен файл
+
+    def __init__(self, info):
+        super().__init__(); self.info = info; self._cancel = False
+
+    def cancel(self):
+        self._cancel = True
+
+    def run(self):
+        import requests, shutil
+        folder = Path(tempfile.mkdtemp(prefix="RMRPAssistant_update_"))
+        path = folder / INSTALLER_NAME
+        try:
+            fresh, err = fetch_release()          # релиз «latest» пересобирается: берём актуальные размер и сумму
+            if not fresh: raise RuntimeError(err)
+            self.info = fresh
+            url = self.info["url"]
+            for _ in range(6):                 # редиректы проверяем вручную: каждый шаг только на GitHub
+                if not trusted_update_url(url): raise RuntimeError("Адрес загрузки не прошёл проверку.")
+                r = requests.get(url, stream=True, timeout=(10, 60), allow_redirects=False)
+                if r.status_code in (301, 302, 303, 307, 308):
+                    url = urljoin(url, r.headers.get("Location", "")); r.close(); continue
+                break
+            else:
+                raise RuntimeError("Слишком много перенаправлений.")
+            with r:
+                r.raise_for_status()
+                got, h = 0, hashlib.sha256()
+                with open(path, "wb") as f:
+                    for chunk in r.iter_content(1 << 18):
+                        if self._cancel: raise RuntimeError("cancelled")
+                        f.write(chunk); h.update(chunk); got += len(chunk)
+                        if got > self.info["size"]: raise RuntimeError("Файл больше ожидаемого.")
+                        self.progress.emit(min(99, int(got * 100 / self.info["size"])))
+            if got != self.info["size"]:
+                raise RuntimeError("Файл скачан не полностью. Повтори обновление.")
+            if h.hexdigest() != self.info["sha256"]:
+                raise RuntimeError("Контрольная сумма не совпала. Файл не будет запущен.")
+            with open(path, "rb") as f:
+                if f.read(2) != b"MZ": raise RuntimeError("Скачанный файл не похож на установщик Windows.")
+            self.verified = dict(self.info); self.done.emit(str(path), "")
+        except Exception as e:
+            shutil.rmtree(folder, ignore_errors=True)
+            self.done.emit("", "cancelled" if self._cancel else scrub(e))
+
+
+def launch_installer(path):
+    """Тихая установка поверх текущей версии; после неё установщик сам запускает программу."""
+    flags = 0x00000008 | 0x00000200 if sys.platform == "win32" else 0     # DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP
+    return subprocess.Popen([str(path), "/SILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/CLOSEAPPLICATIONS", "/relaunch=1"],
+                            close_fds=True, creationflags=flags, cwd=str(Path(path).parent))
+
+
 # ---------------------------------------------------------------- главное окно
 class MainWindow(QMainWindow):
     def __init__(self):
@@ -1205,8 +1474,8 @@ class MainWindow(QMainWindow):
         self.config = load_config()
         self.api_key = self.config.get("api_key", "")        # ключ из хранилища Windows читается после показа окна
         self.theme = THEMES.get(self.config.get("theme"), THEMES["dark"])
-        self.worker = self.fetcher = self.voice_worker = self.speak_worker = self.prewarm_worker = None
-        self.mic_on = False
+        self.worker = self.fetcher = self.voice_worker = self.speak_worker = self.prewarm_worker = self.dl_worker = self.upd_check = self.upd_dl = self.update_info = None
+        self.mic_on = False; self.voice_ready = False; self.dict_gen = 0
         self.messages = []
         self.busy = False
         self.mini = False
@@ -1235,6 +1504,8 @@ class MainWindow(QMainWindow):
             self.ic(b, icon, "nav"); b.clicked.connect(lambda _=False, i=idx: self.switch_page(i))
             sl.addWidget(b); self.nav_btns.append(b)
         sl.addStretch(1)
+        self.update_btn = QPushButton(); self.update_btn.setObjectName("update"); self.update_btn.setCursor(Qt.PointingHandCursor)
+        self.update_btn.clicked.connect(self.start_update); self.update_btn.hide(); sl.addWidget(self.update_btn); sl.addSpacing(6)
         settings = QPushButton("  Настройки"); settings.setObjectName("nav"); settings.setCursor(Qt.PointingHandCursor)
         self.ic(settings, "settings", "nav"); settings.clicked.connect(self.open_settings); sl.addWidget(settings)
         self.sidebar_status = QLabel(); self.sidebar_status.setObjectName("status"); self.sidebar_status.setTextFormat(Qt.RichText)
@@ -1252,8 +1523,97 @@ class MainWindow(QMainWindow):
         self.create_tray()
         self.refresh_status()
         QTimer.singleShot(0, self.load_key)
+        QTimer.singleShot(3000, self.restore_update_state)
         QTimer.singleShot(400, self.register_hotkey)
         QTimer.singleShot(2000, self.check_auto_update)
+        QTimer.singleShot(4000, self.auto_check_updates)
+
+    # ---- обновление
+    def restore_update_state(self):
+        """Кнопка «Обновить» переживает перезапуск, а след прошлого обновления убираем."""
+        for old in Path(tempfile.gettempdir()).glob("RMRPAssistant_update*"):
+            shutil_rmtree(old)
+        info = self.config.get("update_info")
+        if isinstance(info, dict) and (parse_version(info.get("version")) or (0,)) > parse_version(APP_VERSION) \
+                and info.get("url") and trusted_update_url(info["url"]):
+            self.show_update(info)
+        pending = parse_version(self.config.get("update_pending"))
+        if pending:
+            self.config["update_pending"] = ""; save_config(self.config)
+            if pending > parse_version(APP_VERSION):
+                self.upd_status.setText("Прошлое обновление не завершилось. Повтори его или скачай установщик вручную.")
+
+    def auto_check_updates(self):
+        if self.config.get("check_updates", True) and time.time() - float(self.config.get("update_checked", 0)) > CHECK_EVERY:
+            self.check_updates(False)
+
+    def check_updates(self, manual=False):
+        if self.upd_check and self.upd_check.isRunning(): return
+        if manual: self.upd_status.setText("Проверяю…")
+        self.upd_check = UpdateCheckWorker()
+        self.upd_check.done.connect(lambda info, err: self.on_update_checked(info, err, manual))
+        self.upd_check.start()
+
+    def on_update_checked(self, info, err, manual):
+        if err:                                  # ошибку не принимаем за «обновлений нет»
+            if manual: self.upd_status.setText(err)
+            return
+        self.config["update_checked"] = time.time()
+        remote = parse_version(info.get("version")) if info else None
+        if remote and remote > parse_version(APP_VERSION):
+            self.config["update_info"] = info; save_config(self.config); self.show_update(info)
+            self.upd_status.setText(f"Доступна версия {info['version']}")
+        else:
+            self.config["update_info"] = None; save_config(self.config)
+            self.update_info = None; self.update_btn.hide()
+            self.upd_status.setText(f"Установлена последняя версия ({APP_VERSION})" if manual else "")
+
+    def show_update(self, info):
+        self.update_info = info
+        self.update_btn.setText(f"Обновить до {info['version']}"); self.update_btn.setEnabled(True); self.update_btn.show()
+
+    def start_update(self):
+        if not self.update_info or (self.upd_dl and self.upd_dl.isRunning()): return
+        v = self.update_info["version"]
+        if not ask(self, "Обновление", f"Версия {v} готова к установке.\n\nПрограмма скачает её, закроется, обновится и запустится снова. "
+                   "База правил, настройки и ключ сохранятся.\n\nОбновить сейчас?", "Обновить", "Позже"):
+            return
+        self.update_btn.setEnabled(False); self.update_btn.setText("Скачиваю…")
+        self.upd_dl = UpdateDownloadWorker(self.update_info)
+        self.upd_dl.progress.connect(lambda p: self.update_btn.setText(f"Скачиваю… {p}%"))
+        self.upd_dl.done.connect(self.on_update_downloaded); self.upd_dl.start()
+
+    def update_failed(self, text):
+        self.update_btn.setEnabled(True)
+        if self.update_info: self.update_btn.setText(f"Обновить до {self.update_info['version']}")
+        if ask(self, "Обновление", text + "\n\nОткрыть страницу загрузки, чтобы установить вручную?", "Открыть", "Закрыть"):
+            QDesktopServices.openUrl(QUrl(RELEASES_PAGE))
+
+    def on_update_downloaded(self, path, err):
+        if err == "cancelled": return
+        if err:
+            self.update_failed("Не удалось скачать обновление: " + err); return
+        v = self.upd_dl.verified if self.upd_dl else None
+        if not v or not file_ok(path, v["size"], v["sha256"]):        # перед запуском сверяем файл ещё раз
+            self.update_failed("Файл обновления изменился после загрузки и не будет запущен."); return
+        self.update_btn.setText("Устанавливаю…")
+        try:
+            proc = launch_installer(path)
+        except OSError as e:
+            self.update_failed("Windows не дал запустить установщик (так бывает при включённом Smart App Control, "
+                               "потому что установщик не подписан): " + scrub(e)); return
+        self.install_waited = 0
+        self.install_timer = QTimer(self); self.install_timer.timeout.connect(lambda: self.after_installer_start(proc, v["version"]))
+        self.install_timer.start(500)
+
+    def after_installer_start(self, proc, version):
+        code = proc.poll(); self.install_waited += 1
+        if code not in (None, 0):
+            self.install_timer.stop(); self.update_failed(f"Установщик завершился с ошибкой (код {code})."); return
+        if self.install_waited < 8: return                        # даём установщику 4 с: он мог остановиться на запросе UAC
+        self.install_timer.stop()
+        self.config["update_pending"] = version; save_config(self.config)
+        self.quit_app()
 
     def load_key(self):
         key = get_api_key(self.config)
@@ -1262,7 +1622,7 @@ class MainWindow(QMainWindow):
         self.api_key = key; self.refresh_status(); self.prewarm()
 
     def prewarm(self):
-        if self.api_key:
+        if self.api_key and not (self.prewarm_worker and self.prewarm_worker.isRunning()):
             self.prewarm_worker = PrewarmWorker(self.config.get("base_url", "")); self.prewarm_worker.start()
 
     # ---- тема и иконки
@@ -1431,6 +1791,10 @@ class MainWindow(QMainWindow):
         title = QLabel("О программе"); title.setObjectName("h1"); layout.addWidget(title); layout.addSpacing(18)
         name = QLabel("RMRP Assistant"); name.setStyleSheet("font-size:15pt;font-weight:700"); layout.addWidget(name)
         v = QLabel(f"Версия {APP_VERSION}"); v.setObjectName("muted"); layout.addWidget(v)
+        urow = QHBoxLayout(); urow.setSpacing(12); urow.setContentsMargins(0, 8, 0, 0)
+        ub = QPushButton("Проверить обновления"); ub.setObjectName("ghost"); ub.clicked.connect(lambda: self.check_updates(True)); urow.addWidget(ub)
+        self.upd_status = QLabel(""); self.upd_status.setObjectName("muted"); urow.addWidget(self.upd_status); urow.addStretch(1)
+        layout.addLayout(urow)
         p = QLabel("Справочный AI-помощник для RMRP, сервер «Патрики». Не управляет игровым персонажем.")
         p.setWordWrap(True); layout.addSpacing(6); layout.addWidget(p); layout.addSpacing(14)
         for heading, body in [
@@ -1474,6 +1838,7 @@ class MainWindow(QMainWindow):
         return h[-n:]
 
     def ask(self):
+        self.finish_dictation_sync()
         q = self.question.text().strip()
         if not q or self.busy: return
         if not self.api_key:
@@ -1483,7 +1848,6 @@ class MainWindow(QMainWindow):
         if wait > 0:
             self.flash(f"Подожди {wait:.0f} с"); return
         self.last_ask = time.monotonic()
-        self.stop_dictation()
         category = self.category.currentText()
         history = self.history_for_request()
         context, picked, total = build_context(q, category, int(self.config.get("max_context_chars", 60000)),
@@ -1547,17 +1911,66 @@ class MainWindow(QMainWindow):
     def voice_input(self):
         if self.voice_worker and self.voice_worker.isRunning():
             self.stop_dictation(); return
-        self.voice_worker = VoiceWorker()
-        self.voice_worker.ready.connect(lambda: self.flash("Слушаю…", 60000))
-        self.voice_worker.phrase.connect(self.on_voice_phrase)
-        self.voice_worker.failed.connect(self.on_voice_failed)
-        self.voice_worker.finished.connect(self.on_voice_finished)
-        self.set_mic(True); self.flash("Включаю микрофон…", 60000)
-        self.voice_worker.start()
+        if self.dl_worker and self.dl_worker.isRunning(): return
+        key = self.config.get("voice_model", "small")
+        key = key if key in VOSK_MODELS else "small"
+        if not model_installed(key):
+            size = VOSK_MODELS[key][2]
+            if ask(self, "Диктовка", f"Для диктовки один раз нужно скачать модель распознавания речи ({size}). "
+                   "Дальше она работает без интернета.\n\nСкачать сейчас?", "Скачать", "Отмена"):
+                self.download_model(key)
+            return
+        self.start_dictation(key)
+
+    def download_model(self, key):
+        self.dl_worker = ModelDownloadWorker(key)
+        self.dl_worker.progress.connect(lambda p: self.flash(f"Скачиваю модель диктовки: {p}%", 600000))
+        self.dl_worker.done.connect(lambda err, k=key: self.on_model_downloaded(k, err))
+        self.flash("Скачиваю модель диктовки…", 600000); self.dl_worker.start()
+
+    def on_model_downloaded(self, key, err):
+        self.refresh_status()
+        if err == "cancelled": return
+        if err:
+            info(self, "Диктовка", "Не удалось скачать модель. Проверь интернет и повтори.\n" + err); return
+        self.flash("Модель диктовки готова. Нажми микрофон.", 6000)
+
+    def start_dictation(self, key):
+        self.dict_base, self.dict_final = self.question.text(), ""
+        self.dict_gen = gen = getattr(self, "dict_gen", 0) + 1; self.voice_ready = False
+        w = self.voice_worker = VoiceWorker(model_dir(key))
+        w.ready.connect(lambda: self.on_voice_ready(gen))
+        w.partial.connect(lambda p: gen == self.dict_gen and self.show_dictation(p))
+        w.final.connect(lambda t: gen == self.dict_gen and self.on_voice_final(t))
+        w.failed.connect(lambda e: gen == self.dict_gen and self.on_voice_failed(e))
+        w.finished.connect(lambda: gen == self.dict_gen and self.on_voice_finished())
+        self.question.setReadOnly(True); self.set_mic(True); self.flash("Запускаю распознавание…", 60000)
+        w.start()
+
+    def on_voice_ready(self, gen):
+        if gen == self.dict_gen:
+            self.voice_ready = True; self.flash("Слушаю…", 60000)
+
+    def show_dictation(self, partial=""):
+        self.question.setText(compose_dictation(self.dict_base, self.dict_final, partial))
+        self.question.setCursorPosition(len(self.question.text()))
+
+    def on_voice_final(self, text):
+        self.dict_final = (self.dict_final + " " + text).strip(); self.show_dictation()
 
     def stop_dictation(self):
         if self.voice_worker and self.voice_worker.isRunning():
-            self.voice_worker.stop(); self.set_mic(False); self.flash("Дописываю последнюю фразу…", 4000)
+            self.voice_worker.stop(); self.set_mic(False); self.flash("Дописываю последние слова…", 4000)
+
+    def finish_dictation_sync(self):
+        """Останавливает диктовку и ждёт последние слова, чтобы они попали в поле до отправки."""
+        w = self.voice_worker
+        if w and w.isRunning():
+            w.stop()
+            if self.voice_ready:                           # слушает: ждём недолго, чтобы забрать последние слова
+                w.wait(2500); QApplication.processEvents()
+            self.dict_gen += 1                             # опоздавшие сигналы этой диктовки больше не нужны
+            self.question.setReadOnly(False); self.set_mic(False)
 
     def set_mic(self, on):
         self.mic_on = on
@@ -1565,27 +1978,22 @@ class MainWindow(QMainWindow):
         self.voice_btn.style().unpolish(self.voice_btn); self.voice_btn.style().polish(self.voice_btn)
         self.icon_refs = [r for r in self.icon_refs if r[0] is not self.voice_btn]
         self.ic(self.voice_btn, "mic", "onaccent" if on else "muted")
-        self.foot.setText("Говори: текст появляется в поле. Нажми микрофон ещё раз, чтобы закончить. Отправка кнопкой или Enter." if on else FOOT_TEXT)
-
-    def on_voice_phrase(self, text):
-        cur = self.question.text().rstrip()
-        text = text.strip()
-        if not cur or cur[-1] in ".!?":
-            text = text[:1].upper() + text[1:]
-        self.question.setText((cur + " " + text).strip()); self.question.setCursorPosition(len(self.question.text()))
+        self.foot.setText("Говори: слова появляются в поле. Нажми микрофон ещё раз, чтобы закончить. Отправка кнопкой или Enter." if on else FOOT_TEXT)
 
     def on_voice_failed(self, err):
         self.set_mic(False)
-        if err == "import":
-            info(self, "Диктовка", "Голосовой модуль не установлен в этой сборке.")
-        elif err.startswith("mic:"):
+        if err.startswith("import:"):
+            info(self, "Диктовка", "Модуль распознавания не найден в этой сборке. Обнови программу.\n" + scrub(err[7:]))
+        elif err.startswith("model:"):
+            info(self, "Диктовка", "Не удалось загрузить модель. Удали папку " + str(MODELS_DIR) +
+                 " и нажми микрофон ещё раз: модель скачается заново.\n" + scrub(err[6:]))
+        else:
             info(self, "Диктовка", "Не удалось включить микрофон. Проверь, что он подключён и разрешён: "
                  "Параметры Windows → Конфиденциальность → Микрофон → «Разрешить классическим приложениям».\n" + scrub(err[4:]))
-        else:
-            info(self, "Диктовка", "Не удалось распознать речь. Нужен интернет (распознавание онлайн).\n" + scrub(err))
 
     def on_voice_finished(self):
-        self.set_mic(False); self.refresh_status(); self.question.setFocus()
+        self.question.setReadOnly(False); self.set_mic(False); self.refresh_status()
+        self.question.setFocus(); self.question.setCursorPosition(len(self.question.text()))
 
     def speak(self, text):
         self.speak_worker = SpeakWorker(re.sub(r"[*#`>]", "", text)); self.speak_worker.start()
@@ -1858,9 +2266,11 @@ class MainWindow(QMainWindow):
             pass
         if self.voice_worker and self.voice_worker.isRunning():
             self.voice_worker.stop(); self.voice_worker.wait(3000)
-        for w in (self.worker, self.fetcher):
+        for w in (self.worker, self.fetcher, self.dl_worker, self.upd_dl):
             if w and w.isRunning():
                 w.cancel(); w.wait(1500)
+        for w in (self.upd_check, self.prewarm_worker, self.speak_worker):
+            if w and w.isRunning(): w.wait(1000)
         self.tray.hide(); QApplication.quit()
 
     def toggle_window(self):
@@ -1877,7 +2287,30 @@ class MainWindow(QMainWindow):
             event.accept(); self.quit_app()
 
 
+def selftest():
+    """Проверка собранной программы: все модули и библиотеки на месте. Результат в selftest.txt рядом с программой."""
+    import importlib
+    lines, ok = [], True
+    for mod in ("PySide6.QtSvg", "requests", "keyring", "vosk", "sounddevice"):
+        try:
+            importlib.import_module(mod); lines.append("ok    " + mod)
+        except Exception as e:
+            ok = False; lines.append(f"FAIL  {mod}: {e}")
+    try:
+        import sounddevice as sd
+        lines.append(f"audio devices: {len(sd.query_devices())}")
+    except Exception as e:
+        lines.append(f"audio query skipped: {e}")
+    icon_ok = resource_path("app.ico").exists(); ok = ok and icon_ok; lines.append(f"{'ok   ' if icon_ok else 'FAIL '} app.ico")
+    lines.append("version " + APP_VERSION)
+    folder = Path(sys.executable).parent if getattr(sys, "frozen", False) else Path(__file__).parent
+    (folder / "selftest.txt").write_text("\n".join(lines), encoding="utf-8")
+    sys.exit(0 if ok else 1)
+
+
 if __name__ == "__main__":
+    if "--selftest" in sys.argv:
+        selftest()
     if sys.platform == "win32":
         try:
             import ctypes
@@ -1896,4 +2329,5 @@ if __name__ == "__main__":
     window = MainWindow(); window.show()
     code = app.exec()
     lock.unlock()
-    sys.exit(code)
+    sys.stdout and sys.stdout.flush()
+    os._exit(code)          # без ожидания потоков, которые ещё могут висеть на сети: так не будет сбоя при выходе

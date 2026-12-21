@@ -50,6 +50,8 @@ Type: files; Name: "{app}\RMPAssistant.exe"
 Type: files; Name: "{autodesktop}\RMP Assistant.lnk"
 Type: files; Name: "{autoprograms}\RMP Assistant.lnk"
 Type: files; Name: "{userstartup}\RMP Assistant.lnk"
+; Сборка onedir: убираем библиотеки прежней версии, чтобы они не смешивались с новыми
+Type: filesandordirs; Name: "{app}\_internal"
 
 [Tasks]
 Name: "desktopicon"; Description: "Создать ярлык на рабочем столе"; Flags: checkedonce
@@ -65,8 +67,15 @@ Name: "{userstartup}\{#AppName}"; Filename: "{app}\{#AppExe}"; Tasks: autostart
 
 [Run]
 Filename: "{app}\{#AppExe}"; Description: "Запустить {#AppName}"; Flags: nowait postinstall skipifsilent
+; После обновления из программы (параметр /relaunch=1) запускаем её снова
+Filename: "{app}\{#AppExe}"; Flags: nowait runasoriginaluser; Check: RelaunchRequested
 
 [Code]
+function RelaunchRequested: Boolean;
+begin
+  Result := ExpandConstant('{param:relaunch|0}') = '1';
+end;
+
 // При удалении спрашиваем, убирать ли базу правил и настройки (папка в %APPDATA%).
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 var

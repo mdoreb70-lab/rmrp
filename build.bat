@@ -5,24 +5,22 @@ echo === RMRP Assistant: build ===
 
 where py >nul 2>nul
 if errorlevel 1 goto :nopython
-echo Python not found. Trying to install Python 3.12 with winget...
-winget install -e --id Python.Python.3.12 --silent --accept-package-agreements --accept-source-agreements
-echo.
-echo If the install finished, CLOSE this window and run build.bat again (Windows needs a new window to see Python).
-echo If winget is missing, install Python 3.12 from https://www.python.org/downloads/ and tick "Add python.exe to PATH".
-pause
-exit /b 1
 
-:fail
+if not exist .venv py -3 -m venv .venv
+call .venv\Scripts\activate.bat
+
+python -m pip install --upgrade pip
+pip install -r requirements.txt
+if errorlevel 1 goto :fail
 pip install -r requirements-voice.txt
-if errorlevel 1 echo [!] Voice modules were not installed - the app will be built without voice.
+if errorlevel 1 echo [!] Optional pyttsx3 (read answers aloud) was not installed - the app will be built without it.
 pip install pyinstaller
 if errorlevel 1 goto :fail
 
 if exist build rmdir /s /q build
 if exist dist rmdir /s /q dist
 
-pyinstaller --noconfirm --clean --windowed --exclude-module tkinter --exclude-module unittest --name RMRPAssistant --icon app.ico --add-data "app.ico;." --hidden-import speech_recognition --hidden-import pyttsx3 --hidden-import pyttsx3.drivers --hidden-import pyttsx3.drivers.sapi5 --hidden-import win32com.client --hidden-import keyring.backends.Windows main.py
+pyinstaller --noconfirm --clean --windowed --exclude-module tkinter --exclude-module unittest --name RMRPAssistant --icon app.ico --add-data "app.ico;." --collect-all vosk --collect-all sounddevice --collect-all _sounddevice_data --hidden-import pyttsx3 --hidden-import pyttsx3.drivers --hidden-import pyttsx3.drivers.sapi5 --hidden-import win32com.client --hidden-import keyring.backends.Windows main.py
 if errorlevel 1 goto :fail
 
 echo.
@@ -50,6 +48,7 @@ exit /b 0
 :haveiscc
 "%ISCC%" /DAppVersion=%APPVER% installer.iss
 if errorlevel 1 goto :fail
+echo.
 echo Installer: installer_output\RMRPAssistant_Setup.exe
 pause
 exit /b 0
@@ -61,7 +60,11 @@ if exist "%ISCC_USER%" set "ISCC=%ISCC_USER%"
 exit /b 0
 
 :nopython
-echo Python not found. Install Python 3.11 or 3.12 from python.org and tick "Add to PATH".
+echo Python not found. Trying to install Python 3.12 with winget...
+winget install -e --id Python.Python.3.12 --silent --accept-package-agreements --accept-source-agreements
+echo.
+echo If the install finished, CLOSE this window and run build.bat again (Windows needs a new window to see Python).
+echo If winget is missing, install Python 3.12 from https://www.python.org/downloads/ and tick "Add python.exe to PATH".
 pause
 exit /b 1
 
