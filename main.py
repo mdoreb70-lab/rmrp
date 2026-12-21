@@ -22,7 +22,7 @@ def resource_path(name):
     return base / name
 
 
-APP_VERSION = "2.4.0"
+APP_VERSION = "2.5.0"
 APP_DIR = Path(os.getenv("APPDATA", str(Path.home()))) / "RMPAssistant"
 APP_DIR.mkdir(parents=True, exist_ok=True)
 MODELS_DIR = APP_DIR / "models"
@@ -158,7 +158,7 @@ def default_config():
     return {"api_key": "", "base_url": "https://api.openai.com/v1", "model": "gpt-4o-mini",
             "always_on_top": True, "voice_reply": False, "max_context_chars": 24000,
             "search_top_k": 8, "history_messages": 4, "theme": "dark", "mini_opacity": 92,
-            "global_hotkey": True, "auto_update_days": 7, "cfg_ver": 3, "voice_model": "small", "check_updates": True, "update_checked": 0, "update_info": None, "update_pending": "", "last_sync": "", "update_snooze": "",
+            "global_hotkey": True, "auto_update_days": 7, "cfg_ver": 3, "voice_model": "small", "check_updates": True, "update_checked": 0, "update_info": None, "update_pending": "", "last_sync": "", "update_snooze": "", "instant_answer": True,
             "consent_host": "", "answer_mode": DEFAULT_MODE, "quick_questions": list(DEFAULT_QUICK)}
 
 
@@ -364,6 +364,156 @@ def build_context(question, category, limit, topk):
     return head + "\n\n".join(picked), len(picked), n
 
 
+# ---------------------------------------------------------------- пункты и штрафы
+FINES_VER = 1
+ITEM_RE = re.compile(r"(?m)^[ \t]*(\d{1,3}(?:\.\d{1,3})+\.?|\d{1,3}[.)])[ \t]+(?=\S)")
+TAG_RE = re.compile(r"\[([^\[\]]{2,120})\]")
+PENALTY_WORDS = re.compile(
+    r"demorgan|деморган|warn|варн|ban\b|бан\b|mute|мут\b|jail|kick|кик|permaban|pacifist|respawn|"
+    r"предупрежд|выговор|снят|удален|блокировк|принудительн|штраф|лишени|арест|увольнени|понижени|отстранени|"
+    r"перманент|рассмотр", re.I)
+PUNISH_RE = re.compile(r"[Нн]аказ[ыи]вается\s+([^.;\n]{3,200})")
+FINE_RE = re.compile(r"штраф(?:ом|а|ы)?\s+в\s+размере\s+[^.;\n]{3,80}", re.I)
+MONEY_RE = re.compile(r"\d[\d .,]{2,14}\s?(?:₽|руб(?:\.|лей|ля)?|\$)")
+
+
+def clean_text(text):
+    text = re.sub(r"[\u200b\u200c\u200d\ufeff]", "", text or "")
+    return re.sub(r"[ \t]*Нажмите,? чтобы раскрыть\.{0,3}", "", text)
+
+
+def split_items(text):
+    """Режет текст на пронумерованные пункты: [(номер, текст)]."""
+    text = clean_text(text)
+    ms = list(ITEM_RE.finditer(text))
+    if not ms:
+        t = text.strip()
+        return [("", t)] if t else []
+    out = []
+    for i, m in enumerate(ms):
+        end = ms[i + 1].start() if i + 1 < len(ms) else len(text)
+        body = text[m.end():end].strip()
+        if body:
+            out.append((m.group(1).rstrip(".)"), body))
+    return out
+
+
+def extract_penalty(item):
+    """Наказание из текста пункта: [Demorgan 120 минут], «наказывается …», «штраф в размере …»."""
+    found = []
+    for m in TAG_RE.finditer(item):
+        tag = " ".join(m.group(1).split())
+        if PENALTY_WORDS.search(tag):
+            found.append(tag)
+    if not found:
+        m = PUNISH_RE.search(item)
+        if m: found.append(" ".join(m.group(1).split()))
+        else:
+            m = FINE_RE.search(item)
+            if m: found.append(" ".join(m.group(0).split()))
+            elif "штраф" in item.lower():
+                m = MONEY_RE.search(item)
+                if m: found.append("Штраф " + m.group(0).strip())
+    uniq = []
+    for f in found:
+        if f not in uniq: uniq.append(f)
+    return " | ".join(uniq)[:220]
+
+
+def strip_tags(item):
+    return " ".join(TAG_RE.sub("", item).split())
+
+
+def rule_items(text):
+    """[(номер, текст без тегов, наказание)] для всех пунктов блока."""
+    return [(ref, strip_tags(body), extract_penalty(body)) for ref, body in split_items(text)]
+
+
+def rules_signature(con):
+    n, mx, ln, ids = con.execute("SELECT count(*), coalesce(max(updated_at),''), coalesce(sum(length(content)),0), "
+                                 "coalesce(sum(id),0) FROM rules").fetchone()
+    return f"{FINES_VER}:{n}:{mx}:{ln}:{ids}"
+
+
+def ensure_fines():
+    """Пересобирает таблицу штрафов, если правила изменились. True, если пересобрано."""
+    with db() as con:
+        con.execute("CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT)")
+        con.execute("CREATE TABLE IF NOT EXISTS fines (id INTEGER PRIMARY KEY AUTOINCREMENT, rule_id INTEGER, "
+                    "category TEXT, title TEXT, ref TEXT, violation TEXT, penalty TEXT, source TEXT)")
+        sig = rules_signature(con)
+        row = con.execute("SELECT value FROM meta WHERE key='fines_sig'").fetchone()
+        if row and row[0] == sig:
+            return False
+        rows = []
+        for rid, cat, title, content, source in con.execute("SELECT id,category,title,content,source FROM rules ORDER BY id").fetchall():
+            for ref, text, pen in rule_items(content):
+                if pen:
+                    rows.append((rid, cat, title, ref, text[:600], pen, source or ""))
+        con.execute("DELETE FROM fines")
+        con.executemany("INSERT INTO fines(rule_id,category,title,ref,violation,penalty,source) VALUES (?,?,?,?,?,?,?)", rows)
+        con.execute("INSERT OR REPLACE INTO meta(key,value) VALUES('fines_sig',?)", (sig,))
+    return True
+
+
+def load_fines():
+    """[(category,title,ref,violation,penalty,source,stems)] из таблицы штрафов."""
+    ensure_fines()
+    with db() as con:
+        rows = con.execute("SELECT category,title,ref,violation,penalty,source FROM fines ORDER BY id").fetchall()
+    return [r + ({stem(w) for w in tokens(f"{r[1]} {r[3]} {r[4]}")},) for r in rows]
+
+
+def search_fines(rows, query, category=""):
+    q = [w[:5] for w in tokens(query)]
+    qraw = query.strip().lower()
+    numeric = qraw.rstrip(".") if re.fullmatch(r"\d+(?:\.\d+)*\.?", qraw) else ""
+    out = []
+    for r in rows:
+        if category and r[0] != category: continue
+        if not q and not qraw:
+            out.append((0, r)); continue
+        hit = sum(1 for w in q if any(x.startswith(w) or w.startswith(x) for x in r[6]))
+        if r[2] and numeric and (r[2] == numeric or r[2].startswith(numeric + ".")): hit += 3
+        need = max(1, round(len(q) * 0.6)) if q else 1
+        if hit >= need: out.append((hit, r))
+    out.sort(key=lambda x: -x[0])
+    return [r for _, r in out]
+
+
+def instant_results(question, category, topk=8, limit=3):
+    """Самые подходящие пункты правил без ИИ: [{ref,text,penalty,cat,title,source}]."""
+    q = {stem(w) for w in tokens(question)}
+    if not q: return []
+    with db() as con:
+        rows = fts_candidates(con, question, category, topk)
+        if not rows:
+            rows = fallback_candidates(con, question, category)[:topk]
+    cands = []
+    for cat, title, content, source in rows:
+        tt = {stem(w) for w in tokens(title)}
+        for ref, text, pen in rule_items(content):
+            cands.append((cat, title, source or "", ref, text, pen, {stem(w) for w in tokens(text)}, tt))
+    if not cands: return []
+    import math
+    weight = {w: 1 + math.log((len(cands) + 1) / (1 + sum(1 for c in cands if w in c[6]))) for w in q}
+    need = 0.9 if len(q) <= 2 else 2.2
+    scored = []
+    for cat, title, source, ref, text, pen, st, tt in cands:
+        sc = sum(weight[w] for w in q & st) + 0.5 * sum(weight[w] for w in q & tt)
+        if sc >= need:
+            scored.append((sc + (0.4 if pen else 0) + (0.3 if cat == category else 0),
+                           {"ref": ref, "text": text, "penalty": pen, "cat": cat, "title": title, "source": source}))
+    scored.sort(key=lambda x: -x[0])
+    out, seen = [], set()
+    for _, it in scored:
+        key = (it["cat"], it["ref"], it["text"][:60])
+        if key in seen: continue
+        seen.add(key); out.append(it)
+        if len(out) >= limit: break
+    return out
+
+
 # ---------------------------------------------------------------- текст
 def chunk_text(text, max_len=1800):
     paras = [p.strip() for p in re.split(r"\n\s*\n", text) if p.strip()]
@@ -467,6 +617,7 @@ QLabel#hero { font-size:27pt; font-weight:700; }
 QLabel#warn { color:$warn; font-weight:600; }
 QLabel#msghead { color:$muted; font-size:9pt; }
 QFrame#userBubble { background:$surface2; border-radius:14px; }
+QFrame#foundBox { background:$surface; border:1px solid $line; border-radius:10px; }
 QFrame#errorBox { background:$surface; border:1px solid $err; border-radius:10px; }
 QFrame#banner { background:$surface; border:1px solid $line; border-radius:10px; }
 QFrame#composer { background:$surface; border:1px solid $line; border-radius:16px; }
@@ -549,6 +700,7 @@ ICONS = {
     "mini": '<polyline points="4 14 10 14 10 20"/><polyline points="20 10 14 10 14 4"/><line x1="14" y1="10" x2="21" y2="3"/><line x1="3" y1="21" x2="10" y2="14"/>',
     "maxi": '<polyline points="15 3 21 3 21 9"/><polyline points="9 21 3 21 3 15"/><line x1="21" y1="3" x2="14" y2="10"/><line x1="3" y1="21" x2="10" y2="14"/>',
     "star": '<polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2"/>',
+    "list": '<line x1="8" y1="6" x2="21" y2="6"/><line x1="8" y1="12" x2="21" y2="12"/><line x1="8" y1="18" x2="21" y2="18"/><line x1="3" y1="6" x2="3.01" y2="6"/><line x1="3" y1="12" x2="3.01" y2="12"/><line x1="3" y1="18" x2="3.01" y2="18"/>',
     "search": '<circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/>',
 }
 
@@ -1135,9 +1287,10 @@ class SettingsDialog(QDialog):
             self.vmodel.addItem("Быстрая, " + size if k == "small" else "Точная, " + size, k)
         self.vmodel.setCurrentIndex(max(0, self.vmodel.findData(cfg.get("voice_model", "small"))))
         self.updates = QCheckBox("Проверять обновления при запуске"); self.updates.setChecked(cfg.get("check_updates", True))
+        self.instant = QCheckBox("Показывать найденные пункты сразу, до ответа ИИ"); self.instant.setChecked(cfg.get("instant_answer", True))
         f.addRow("Тема", self.theme); f.addRow("Прозрачность мини-режима", self.opacity)
         f.addRow("Модель диктовки", self.vmodel)
-        f.addRow("", self.top); f.addRow("", self.hotkey); f.addRow("", self.voice); f.addRow("", self.updates)
+        f.addRow("", self.top); f.addRow("", self.hotkey); f.addRow("", self.voice); f.addRow("", self.instant); f.addRow("", self.updates)
 
         root.addSpacing(6)
         note = QLabel("Ключ хранится в защищённом хранилище Windows. Вопросы, история и выдержки из правил отправляются выбранному API-провайдеру.")
@@ -1163,7 +1316,7 @@ class SettingsDialog(QDialog):
                 "always_on_top": self.top.isChecked(), "voice_reply": self.voice.isChecked(),
                 "global_hotkey": self.hotkey.isChecked(), "max_context_chars": self.limit.value(),
                 "search_top_k": self.topk.value(), "history_messages": self.hist.value(),
-                "auto_update_days": self.days.value(), "answer_mode": self.mode.currentData(), "voice_model": self.vmodel.currentData(), "check_updates": self.updates.isChecked(), "theme": self.theme.currentData(),
+                "auto_update_days": self.days.value(), "answer_mode": self.mode.currentData(), "voice_model": self.vmodel.currentData(), "check_updates": self.updates.isChecked(), "instant_answer": self.instant.isChecked(), "theme": self.theme.currentData(),
                 "mini_opacity": self.opacity.value()}
 
 
@@ -1238,6 +1391,7 @@ class ChatView(QScrollArea):
             streaming = busy and i == len(messages) - 1
             if m["role"] == "user": self.lay.addWidget(self.user_row(m))
             elif m["role"] == "assistant": self.lay.addWidget(self.assistant_row(m, streaming, t))
+            elif m["role"] == "found": self.lay.addWidget(self.found_row(m, t))
             else: self.lay.addWidget(self.error_row(m))
         self.lay.addStretch(1)
         self.apply_widths()
@@ -1265,6 +1419,32 @@ class ChatView(QScrollArea):
             cb.setIcon(svg_icon("copy", t["muted"])); cb.setIconSize(QSize(16, 16))
             cb.clicked.connect(lambda _=False, txt=m["text"]: (QGuiApplication.clipboard().setText(txt), self.win.flash("Ответ скопирован")))
             tools.addWidget(cb); tools.addStretch(1); v.addLayout(tools)
+        return box
+
+    def found_row(self, m, t):
+        box = QWidget(); v = QVBoxLayout(box); v.setContentsMargins(0, 0, 0, 0); v.setSpacing(7)
+        items = m.get("items") or []
+        head = QLabel(f'<b style="color:{t["text"]}">Нашлось в правилах</b>&nbsp;&nbsp;{m.get("ts", "")}')
+        head.setObjectName("msghead"); head.setTextFormat(Qt.RichText); v.addWidget(head)
+        for it in items:
+            card = QFrame(); card.setObjectName("foundBox")
+            cl = QVBoxLayout(card); cl.setContentsMargins(14, 10, 14, 11); cl.setSpacing(5)
+            ref = (f'<b>п. {html.escape(it["ref"])}</b>&nbsp;&nbsp;' if it.get("ref") else "")
+            cl.addWidget(self.label(f'{ref}<span style="color:{t["muted"]}">{html.escape(it["cat"])}</span>'))
+            text = " ".join(it["text"].split())
+            text = text if len(text) <= 260 else text[:257].rstrip() + "…"
+            cl.addWidget(self.label(html.escape(text)))
+            if it.get("penalty"):
+                cl.addWidget(self.label(f'<b style="color:{t["warn"]}">Наказание: {html.escape(it["penalty"])}</b>'))
+            src = it.get("source") or ""
+            if src.startswith("https://"):
+                lk = QLabel(f'<a href="{html.escape(src, quote=True)}" style="color:{t["accent_h"]}">Открыть источник</a>')
+                lk.setTextFormat(Qt.RichText); lk.setTextInteractionFlags(Qt.LinksAccessibleByMouse)
+                lk.linkActivated.connect(lambda u: QDesktopServices.openUrl(QUrl(u)) if u.startswith("https://") else None)
+                cl.addWidget(lk)
+            v.addWidget(card)
+        if m.get("note"):
+            note = self.label(f'<span style="color:{t["muted"]}">{html.escape(m["note"])}</span>'); v.addWidget(note)
         return box
 
     def error_row(self, m):
@@ -1329,6 +1509,51 @@ class RuleDelegate(QStyledItemDelegate):
         f4 = QFont(opt.font); f4.setPointSizeF(8.5); p.setFont(f4)
         p.drawText(QRect(x, r.bottom() - 25, w, 18), Qt.AlignVCenter | Qt.AlignLeft,
                    QFontMetrics(f4).elidedText("Источник: " + (source or "не указан"), Qt.ElideMiddle, w))
+        p.restore()
+
+
+class FineDelegate(QStyledItemDelegate):
+    """Строка таблицы штрафов: раздел, пункт, нарушение и наказание."""
+    def __init__(self, win):
+        super().__init__(win.fine_list); self.win = win
+
+    def sizeHint(self, opt, idx):
+        return QSize(opt.rect.width(), 108 if idx.data(Qt.UserRole + 1) else 54)
+
+    def paint(self, p, opt, idx):
+        data = idx.data(Qt.UserRole + 1)
+        if not data:
+            return super().paint(p, opt, idx)
+        t = self.win.theme; cat, ref, viol, pen, source, title = data
+        r = opt.rect
+        p.save(); p.setRenderHint(QPainter.Antialiasing)
+        if opt.state & QStyle.State_Selected:
+            p.setPen(Qt.NoPen); p.setBrush(QColor(t["accent_dim"])); p.drawRoundedRect(r.adjusted(0, 2, 0, -2), 8, 8)
+        elif opt.state & QStyle.State_MouseOver:
+            p.setPen(Qt.NoPen); p.setBrush(QColor(t["surface"])); p.drawRoundedRect(r.adjusted(0, 2, 0, -2), 8, 8)
+        p.setPen(QPen(QColor(t["line"]))); p.drawLine(r.left() + 4, r.bottom(), r.right() - 4, r.bottom())
+        pad = 14; x = r.left() + pad; w = r.width() - 2 * pad; y = r.top() + 10
+        f = QFont(opt.font); f.setPointSizeF(8.5); f.setBold(True); p.setFont(f)
+        tw = QFontMetrics(f).horizontalAdvance(cat) + 16
+        pill = QRect(x, y, min(tw, w // 2), 19)
+        c = QColor(t["accent"]); c.setAlpha(48)
+        p.setPen(Qt.NoPen); p.setBrush(c); p.drawRoundedRect(pill, 9, 9)
+        p.setPen(QColor(t["accent_h"])); p.drawText(pill, Qt.AlignCenter, QFontMetrics(f).elidedText(cat, Qt.ElideRight, pill.width() - 12))
+        f2 = QFont(opt.font); f2.setPointSizeF(10); f2.setBold(True); p.setFont(f2); p.setPen(QColor(t["text"]))
+        head = f"п. {ref}" if ref else title
+        tx = pill.right() + 10
+        p.drawText(QRect(tx, y - 2, r.right() - pad - tx, 23), Qt.AlignVCenter | Qt.AlignLeft,
+                   QFontMetrics(f2).elidedText(head, Qt.ElideRight, r.right() - pad - tx))
+        f3 = QFont(opt.font); f3.setPointSizeF(9.5); p.setFont(f3); p.setPen(QColor(t["text"]))
+        clip = QRect(x, y + 25, w, 32); p.setClipRect(clip)
+        p.drawText(clip, Qt.TextWordWrap | Qt.AlignTop | Qt.AlignLeft, " ".join(viol[:240].split()))
+        p.setClipping(False)
+        f4 = QFont(opt.font); f4.setPointSizeF(9.5); f4.setBold(True); p.setFont(f4)
+        label = QFontMetrics(f4).elidedText(pen, Qt.ElideRight, w - 20)
+        chip = QRect(x, r.bottom() - 28, QFontMetrics(f4).horizontalAdvance(label) + 18, 22)
+        wc = QColor(t["warn"]); wc.setAlpha(46)
+        p.setPen(Qt.NoPen); p.setBrush(wc); p.drawRoundedRect(chip, 8, 8)
+        p.setPen(QColor(t["warn"])); p.drawText(chip, Qt.AlignCenter, label)
         p.restore()
 
 
@@ -1499,7 +1724,7 @@ class MainWindow(QMainWindow):
         names.addWidget(b1); names.addWidget(b2); logo.addLayout(names); logo.addStretch(1)
         sl.addLayout(logo); sl.addSpacing(22)
         self.nav_btns = []
-        for text, icon, idx in (("Помощник", "chat", 0), ("База правил", "book", 1), ("О программе", "info", 2)):
+        for text, icon, idx in (("Помощник", "chat", 0), ("База правил", "book", 1), ("Штрафы", "list", 2), ("О программе", "info", 3)):
             b = QPushButton("  " + text); b.setObjectName("nav"); b.setCheckable(True); b.setCursor(Qt.PointingHandCursor)
             self.ic(b, icon, "nav"); b.clicked.connect(lambda _=False, i=idx: self.switch_page(i))
             sl.addWidget(b); self.nav_btns.append(b)
@@ -1515,7 +1740,7 @@ class MainWindow(QMainWindow):
         content = QWidget(); cl = QVBoxLayout(content); cl.setContentsMargins(28, 20, 28, 16)
         self.pages = QStackedWidget(); cl.addWidget(self.pages)
         outer.addWidget(content, 1)
-        self.build_chat_page(); self.build_rules_page(); self.build_info_page()
+        self.build_chat_page(); self.build_rules_page(); self.build_fines_page(); self.build_info_page()
         self.apply_theme()
         self.switch_page(0)
         self.local_shortcut = QShortcut(QKeySequence("Ctrl+Shift+Space"), self)
@@ -1649,7 +1874,8 @@ class MainWindow(QMainWindow):
         assets = make_assets(name, self.theme)
         self.setStyleSheet(QSS.safe_substitute(dict(self.theme, **assets)))
         self.refresh_icons(); self.refresh_status(); self.render_chat()
-        if hasattr(self, "rule_list"): self.rule_list.viewport().update()
+        for lw in ("rule_list", "fine_list"):
+            if hasattr(self, lw): getattr(self, lw).viewport().update()
 
     def apply_window_flags(self):
         flags = self.windowFlags()
@@ -1786,6 +2012,54 @@ class MainWindow(QMainWindow):
         bottom.addStretch(1); layout.addLayout(bottom)
         self.pages.addWidget(page); self.refresh_rules()
 
+    def build_fines_page(self):
+        page = QWidget(); layout = QVBoxLayout(page); layout.setContentsMargins(0, 0, 0, 0); layout.setSpacing(12)
+        top = QHBoxLayout(); title = QLabel("Штрафы"); title.setObjectName("h1"); top.addWidget(title); top.addStretch(1)
+        self.fine_count = QLabel(""); self.fine_count.setObjectName("muted"); top.addWidget(self.fine_count)
+        layout.addLayout(top)
+        row = QHBoxLayout(); row.setSpacing(8)
+        self.fine_search = QLineEdit(); self.fine_search.setPlaceholderText("Поиск по нарушению, наказанию или номеру пункта, например 1.9")
+        self.fine_search.setClearButtonEnabled(True); self.fine_search.textChanged.connect(lambda _: self.show_fines()); row.addWidget(self.fine_search, 1)
+        self.fine_filter = QComboBox(); self.fine_filter.setMinimumWidth(180); self.fine_filter.addItem("Все разделы")
+        for c, _ in CATEGORIES: self.fine_filter.addItem(c)
+        self.fine_filter.currentTextChanged.connect(lambda _: self.show_fines()); row.addWidget(self.fine_filter)
+        layout.addLayout(row)
+        self.fine_list = QListWidget(); self.fine_list.setMouseTracking(True)
+        self.fine_list.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.fine_list.setVerticalScrollMode(QListWidget.ScrollPerPixel)
+        self.fine_list.setItemDelegate(FineDelegate(self))
+        self.fine_list.itemDoubleClicked.connect(self.open_fine_source); layout.addWidget(self.fine_list, 1)
+        hint = QLabel("Штрафы вытащены из текста правил автоматически. Двойной клик открывает источник, там точная формулировка.")
+        hint.setObjectName("muted"); hint.setWordWrap(True); layout.addWidget(hint)
+        self.fines_rows = []; self.fines_sig = ""
+        self.pages.addWidget(page)
+
+    def refresh_fines(self):
+        try:
+            with db() as con: sig = rules_signature(con)
+            if sig != self.fines_sig or not self.fines_rows:
+                self.fines_rows = load_fines(); self.fines_sig = sig
+        except sqlite3.Error as e:
+            self.fines_rows = []; self.flash(f"Не удалось прочитать штрафы: {e}")
+        self.show_fines()
+
+    def show_fines(self):
+        self.fine_list.clear()
+        sel = self.fine_filter.currentText()
+        found = search_fines(self.fines_rows, self.fine_search.text(), "" if sel == "Все разделы" else sel)
+        for cat, title, ref, viol, pen, src, _ in found[:400]:
+            it = QListWidgetItem(title); it.setData(Qt.UserRole + 1, (cat, ref, viol, pen, src, title)); self.fine_list.addItem(it)
+        if not found:
+            it = QListWidgetItem("Ничего не найдено." if self.fines_rows else "Штрафов пока нет. Загрузи правила на странице «База правил».")
+            it.setFlags(Qt.NoItemFlags); self.fine_list.addItem(it)
+        shown = min(len(found), 400)
+        self.fine_count.setText(f"Показано {shown} из {len(self.fines_rows)}")
+
+    def open_fine_source(self, item):
+        data = item.data(Qt.UserRole + 1)
+        if data and str(data[4]).startswith("https://"): QDesktopServices.openUrl(QUrl(data[4]))
+        else: self.flash("У этого штрафа нет ссылки на источник")
+
     def build_info_page(self):
         page = QWidget(); layout = QVBoxLayout(page); layout.setContentsMargins(0, 0, 0, 0); layout.setSpacing(0)
         title = QLabel("О программе"); title.setObjectName("h1"); layout.addWidget(title); layout.addSpacing(18)
@@ -1814,6 +2088,7 @@ class MainWindow(QMainWindow):
         for i, b in enumerate(self.nav_btns): b.setChecked(i == index)
         self.refresh_icons()
         if index == 1: self.refresh_rules()
+        if index == 2: self.refresh_fines()
 
     def set_question(self, text):
         self.question.setText(text); self.question.setFocus()
@@ -1841,20 +2116,32 @@ class MainWindow(QMainWindow):
         self.finish_dictation_sync()
         q = self.question.text().strip()
         if not q or self.busy: return
+        instant = bool(self.config.get("instant_answer", True))
+        category = self.category.currentText()
         if not self.api_key:
-            self.open_settings(); return
+            if not instant:
+                self.open_settings(); return
+            found = instant_results(q, category, int(self.config.get("search_top_k", 8)))
+            note = ("ИИ не подключён, показаны только найденные пункты. Для разбора добавь ключ в «Настройках»."
+                    if found else "В базе ничего не нашлось, а ИИ не подключён. Загрузи правила и добавь ключ в «Настройках».")
+            ts = datetime.now().strftime("%H:%M")
+            self.question.clear()
+            self.messages.append({"role": "user", "text": q, "ts": ts, "skip": True})
+            self.messages.append({"role": "found", "items": found, "note": note, "ts": ts})
+            self.render_chat(); return
         if not self.ensure_consent(): return
         wait = MIN_ASK_INTERVAL - (time.monotonic() - self.last_ask)
         if wait > 0:
             self.flash(f"Подожди {wait:.0f} с"); return
         self.last_ask = time.monotonic()
-        category = self.category.currentText()
         history = self.history_for_request()
         context, picked, total = build_context(q, category, int(self.config.get("max_context_chars", 60000)),
                                                int(self.config.get("search_top_k", 20)))
+        found = instant_results(q, category, int(self.config.get("search_top_k", 8))) if instant else []
         ts = datetime.now().strftime("%H:%M")
         self.question.clear()
         self.messages.append({"role": "user", "text": q, "ts": ts})
+        if found: self.messages.append({"role": "found", "items": found, "ts": ts})
         self.messages.append({"role": "assistant", "text": "", "ts": ts})
         self.set_busy(True); self.render_chat()
         self.worker = AskWorker(q, category, self.config, self.api_key, context, history)
@@ -1892,7 +2179,8 @@ class MainWindow(QMainWindow):
     def on_fail(self, err):
         if self.messages and self.messages[-1]["role"] == "assistant" and not self.messages[-1]["text"]:
             self.messages.pop()
-        if self.messages and self.messages[-1]["role"] == "user": self.messages[-1]["skip"] = True
+        for m in reversed(self.messages):
+            if m["role"] == "user": m["skip"] = True; break
         self.messages.append({"role": "error", "text": err})
         self.set_busy(False); self.render_chat()
 
@@ -1904,8 +2192,12 @@ class MainWindow(QMainWindow):
         if not self.messages: return
         path, _ = QFileDialog.getSaveFileName(self, "Сохранить чат", "rmp_chat.txt", "Текст (*.txt)")
         if not path: return
-        names = {"user": "Ты", "assistant": "RMRP Assistant", "error": "Ошибка"}
-        Path(path).write_text("\n\n".join(f"[{m.get('ts', '')}] {names[m['role']]}:\n{m['text']}" for m in self.messages), encoding="utf-8")
+        names = {"user": "Ты", "assistant": "RMRP Assistant", "error": "Ошибка", "found": "Найдено в правилах"}
+        def plain(m):
+            if m["role"] != "found": return m["text"]
+            lines = [f"п. {i['ref']} {i['text']}" + (f" [{i['penalty']}]" if i.get("penalty") else "") for i in m.get("items", [])]
+            return "\n".join(lines) or m.get("note", "")
+        Path(path).write_text("\n\n".join(f"[{m.get('ts', '')}] {names.get(m['role'], m['role'])}:\n{plain(m)}" for m in self.messages), encoding="utf-8")
 
     # ---- голос
     def voice_input(self):
