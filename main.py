@@ -22,7 +22,7 @@ def resource_path(name):
     return base / name
 
 
-APP_VERSION = "2.5.1"
+APP_VERSION = "2.6.0"
 APP_DIR = Path(os.getenv("APPDATA", str(Path.home()))) / "RMPAssistant"
 APP_DIR.mkdir(parents=True, exist_ok=True)
 MODELS_DIR = APP_DIR / "models"
@@ -617,6 +617,11 @@ QLabel#hero { font-size:27pt; font-weight:700; }
 QLabel#warn { color:$warn; font-weight:600; }
 QLabel#msghead { color:$muted; font-size:9pt; }
 QFrame#userBubble { background:$surface2; border-radius:14px; }
+QFrame#setside { background:$surface; border:0; border-right:1px solid $line; }
+QListWidget#setnav { font-size:10.5pt; }
+QListWidget#setnav::item { padding:10px; border-radius:8px; color:$muted; }
+QListWidget#setnav::item:hover { background:$surface2; color:$text; }
+QListWidget#setnav::item:selected { background:$accent_dim; color:$text; }
 QFrame#foundBox { background:$surface; border:1px solid $line; border-radius:10px; }
 QFrame#errorBox { background:$surface; border:1px solid $err; border-radius:10px; }
 QFrame#banner { background:$surface; border:1px solid $line; border-radius:10px; }
@@ -1235,88 +1240,179 @@ def dialog_footer(dlg, save_text="Сохранить"):
     return row
 
 
+PROVIDERS = (
+    ("OpenRouter", "https://openrouter.ai/api/v1", "openrouter.ai/keys"),
+    ("Groq", "https://api.groq.com/openai/v1", "console.groq.com/keys"),
+    ("Ollama Cloud", "https://ollama.com/v1", "ollama.com/settings/keys"),
+    ("DeepSeek", "https://api.deepseek.com/v1", "platform.deepseek.com/api_keys"),
+    ("Google Gemini", "https://generativelanguage.googleapis.com/v1beta/openai", "aistudio.google.com/apikey"),
+    ("OpenAI", "https://api.openai.com/v1", "platform.openai.com/api-keys"),
+)
+FAST_SEARCH = (8, 4, 24000)  # блоки правил, сообщения истории, лимит символов
+
+
 class SettingsDialog(QDialog):
+    """Настройки по разделам: слева список, справа только выбранный раздел."""
     def __init__(self, parent):
         super().__init__(parent)
-        self.setWindowTitle("Настройки"); self.setMinimumWidth(560)
+        self.setWindowTitle("Настройки"); self.setMinimumSize(720, 480); self.resize(780, 560)
         self.main = parent
         cfg = parent.config
-        root = QVBoxLayout(self); root.setContentsMargins(28, 24, 28, 22); root.setSpacing(10)
-        h = QLabel("Настройки"); h.setObjectName("h1"); root.addWidget(h)
+        root = QHBoxLayout(self); root.setContentsMargins(0, 0, 0, 0); root.setSpacing(0)
+        side = QFrame(); side.setObjectName("setside"); side.setFixedWidth(210)
+        sl = QVBoxLayout(side); sl.setContentsMargins(12, 20, 12, 14); sl.setSpacing(10)
+        head = QLabel("Настройки"); head.setObjectName("h2"); head.setContentsMargins(10, 0, 0, 0); sl.addWidget(head)
+        self.nav = QListWidget(); self.nav.setObjectName("setnav"); sl.addWidget(self.nav, 1)
+        root.addWidget(side)
+        right = QVBoxLayout(); right.setContentsMargins(28, 22, 22, 18); right.setSpacing(14)
+        self.stack = QStackedWidget(); right.addWidget(self.stack, 1)
+        right.addLayout(dialog_footer(self))
+        root.addLayout(right, 1)
+        self.nav.currentRowChanged.connect(self.stack.setCurrentIndex)
 
-        def section(title):
-            root.addSpacing(10)
-            l = QLabel(title); l.setObjectName("h2"); root.addWidget(l)
-            f = QFormLayout(); f.setHorizontalSpacing(20); f.setVerticalSpacing(10)
-            f.setFieldGrowthPolicy(QFormLayout.ExpandingFieldsGrow); f.setLabelAlignment(Qt.AlignLeft)
-            root.addLayout(f); return f
-
-        f = section("Подключение")
+        # ---- нейросеть
+        page = self.add_page("Нейросеть", "Откуда приходят ответы: сервис, ключ и модель.")
+        self.provider = QComboBox()
+        for name, url, _ in PROVIDERS: self.provider.addItem(name, url)
+        self.provider.addItem("Свой адрес", "")
+        self.provider_hint = self.row(page, "Сервис", self.provider, " ")
         self.key = QLineEdit(parent.api_key); self.key.setEchoMode(QLineEdit.Password)
         show = QCheckBox("Показать ключ"); show.toggled.connect(lambda on: self.key.setEchoMode(QLineEdit.Normal if on else QLineEdit.Password))
-        self.url = QLineEdit(cfg.get("base_url")); self.model = QLineEdit(cfg.get("model"))
-        f.addRow("API-ключ", self.key); f.addRow("", show); f.addRow("Адрес API", self.url); f.addRow("Модель", self.model)
+        self.row(page, "API-ключ", self.key); page.addWidget(show)
+        self.url = QLineEdit(cfg.get("base_url")); self.row(page, "Адрес API", self.url)
+        self.model = QComboBox(); self.model.setEditable(True); self.model.setInsertPolicy(QComboBox.NoInsert)
+        current = str(cfg.get("model", "")).strip()
+        names = [current] if current else []
+        for x in cfg.get("models") or []:
+            if isinstance(x, str) and x.strip() and x not in names: names.append(x.strip())
+        self.model.addItems(names[:8]); self.model.setCurrentText(current)
+        self.row(page, "Модель", self.model, "Впиши название с сайта сервиса. Раньше использованные есть в списке.")
+        self.sync_provider(); self.url.textChanged.connect(lambda _: self.sync_provider())
+        self.provider.activated.connect(self.pick_provider)
 
-        f = section("Ответ")
+        # ---- ответы и поиск
+        page = self.add_page("Ответы и поиск", "Насколько подробно отвечать и сколько правил отдавать нейросети.")
         self.mode = QComboBox()
         for k, (name, _) in ANSWER_MODES.items(): self.mode.addItem(name, k)
         self.mode.setCurrentIndex(max(0, self.mode.findData(cfg.get("answer_mode", DEFAULT_MODE))))
-        hint = QLabel("Коротко: до 80 слов. Средне: 150–200 слов. Подробно: полный разбор с цитатами, штрафами и нюансами.")
-        hint.setObjectName("muted"); hint.setWordWrap(True)
-        f.addRow("Подробность ответа", self.mode); f.addRow("", hint)
-
-        f = section("Память и поиск")
+        self.row(page, "Подробность ответа", self.mode, "Коротко: до 80 слов. Средне: 150–200. Подробно: с цитатами и нюансами.")
+        self.instant = self.check(page, "Показывать найденные пункты сразу", cfg.get("instant_answer", True),
+                                  "Пункты правил с наказанием появляются в чате до ответа ИИ.")
         def spin(lo, hi, val, step=1):
             s = QSpinBox(); s.setRange(lo, hi); s.setSingleStep(step); s.setValue(val); s.setButtonSymbols(QSpinBox.NoButtons); return s
-        self.topk = spin(5, 60, int(cfg.get("search_top_k", 20)))
-        self.hist = spin(0, 20, int(cfg.get("history_messages", 6)))
-        self.limit = spin(10000, 400000, int(cfg.get("max_context_chars", 60000)), 10000)
-        self.days = spin(0, 90, int(cfg.get("auto_update_days", 7))); self.days.setSpecialValueText("выкл")
-        f.addRow("Блоков правил в запросе", self.topk); f.addRow("Сообщений истории", self.hist)
-        f.addRow("Лимит текста, символов", self.limit); f.addRow("Автообновление базы, дней", self.days)
+        self.topk = spin(5, 60, int(cfg.get("search_top_k", FAST_SEARCH[0])))
+        self.hist = spin(0, 20, int(cfg.get("history_messages", FAST_SEARCH[1])))
+        self.limit = spin(10000, 400000, int(cfg.get("max_context_chars", FAST_SEARCH[2])), 10000)
+        self.row(page, "Блоков правил в запросе", self.topk)
+        self.row(page, "Сообщений истории", self.hist)
+        self.row(page, "Лимит текста, символов", self.limit, "Чем меньше эти три числа, тем быстрее ответ.")
+        fast = QPushButton("Поставить быстрые значения"); fast.setObjectName("ghost"); fast.setAutoDefault(False)
+        fast.clicked.connect(lambda: (self.topk.setValue(FAST_SEARCH[0]), self.hist.setValue(FAST_SEARCH[1]), self.limit.setValue(FAST_SEARCH[2])))
+        page.addWidget(fast, 0, Qt.AlignLeft)
 
-        f = section("Вид и поведение")
+        # ---- вид и окно
+        page = self.add_page("Вид и окно", "Тема и поведение окна во время игры.")
         self.theme = QComboBox(); self.theme.addItem("Тёмная", "dark"); self.theme.addItem("Светлая", "light")
         self.theme.setCurrentIndex(0 if cfg.get("theme") == "dark" else 1)
+        self.row(page, "Тема", self.theme)
         self.opacity = QSlider(Qt.Horizontal); self.opacity.setRange(40, 100); self.opacity.setValue(int(cfg.get("mini_opacity", 92)))
-        self.top = QCheckBox("Поверх всех окон"); self.top.setChecked(cfg.get("always_on_top", True))
-        self.hotkey = QCheckBox("Глобальная клавиша Ctrl+Shift+Space"); self.hotkey.setChecked(cfg.get("global_hotkey", True))
-        self.voice = QCheckBox("Зачитывать ответы голосом"); self.voice.setChecked(cfg.get("voice_reply", False))
+        self.row(page, "Прозрачность мини-режима", self.opacity)
+        self.top = self.check(page, "Поверх всех окон", cfg.get("always_on_top", True))
+        self.hotkey = self.check(page, "Горячая клавиша Ctrl+Shift+Space", cfg.get("global_hotkey", True), "Показывает и прячет окно из игры.")
+
+        # ---- голос
+        page = self.add_page("Голос", "Диктовка вопросов и озвучка ответов.")
         self.vmodel = QComboBox()
         for k, (_, _, size) in VOSK_MODELS.items():
             self.vmodel.addItem("Быстрая, " + size if k == "small" else "Точная, " + size, k)
         self.vmodel.setCurrentIndex(max(0, self.vmodel.findData(cfg.get("voice_model", "small"))))
-        self.updates = QCheckBox("Проверять обновления при запуске"); self.updates.setChecked(cfg.get("check_updates", True))
-        self.instant = QCheckBox("Показывать найденные пункты сразу, до ответа ИИ"); self.instant.setChecked(cfg.get("instant_answer", True))
-        f.addRow("Тема", self.theme); f.addRow("Прозрачность мини-режима", self.opacity)
-        f.addRow("Модель диктовки", self.vmodel)
-        f.addRow("", self.top); f.addRow("", self.hotkey); f.addRow("", self.voice); f.addRow("", self.instant); f.addRow("", self.updates)
+        self.row(page, "Модель диктовки", self.vmodel, "Скачивается один раз, потом работает без интернета.")
+        self.voice = self.check(page, "Зачитывать ответы голосом", cfg.get("voice_reply", False))
 
-        root.addSpacing(6)
-        note = QLabel("Ключ хранится в защищённом хранилище Windows. Вопросы, история и выдержки из правил отправляются выбранному API-провайдеру.")
-        note.setObjectName("muted"); note.setWordWrap(True); root.addWidget(note)
-        root.addSpacing(8)
-        foot = QHBoxLayout()
-        wipe = QPushButton("Удалить все данные"); wipe.setObjectName("danger"); wipe.clicked.connect(self.wipe)
-        foot.addWidget(wipe); foot.addLayout(dialog_footer(self), 1)
-        root.addLayout(foot)
+        # ---- данные и обновления
+        page = self.add_page("Данные и обновления", "База правил, новые версии и твои данные.")
+        self.days = spin(0, 90, int(cfg.get("auto_update_days", 7))); self.days.setSpecialValueText("выкл")
+        self.row(page, "Обновлять базу правил, раз в дней", self.days)
+        self.updates = self.check(page, "Проверять новые версии программы", cfg.get("check_updates", True))
+        self.help(page, "Ключ хранится в защищённом хранилище Windows. Вопросы, история и выдержки из правил отправляются выбранному сервису.")
+        wipe = QPushButton("Удалить все данные"); wipe.setObjectName("danger"); wipe.setAutoDefault(False); wipe.clicked.connect(self.wipe)
+        page.addSpacing(8); page.addWidget(wipe, 0, Qt.AlignLeft)
+
+        for i in range(self.stack.count()):
+            self.stack.widget(i).widget().layout().addStretch(1)
+        self.nav.setCurrentRow(0)
+
+    def add_page(self, title, about):
+        self.nav.addItem(title)
+        area = QScrollArea(); area.setWidgetResizable(True); area.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        body = QWidget(); lay = QVBoxLayout(body); lay.setContentsMargins(0, 0, 10, 0); lay.setSpacing(8)
+        h = QLabel(title); h.setObjectName("h1"); lay.addWidget(h)
+        self.help(lay, about)
+        area.setWidget(body); self.stack.addWidget(area)
+        return lay
+
+    def help(self, lay, text):
+        l = QLabel(text); l.setObjectName("muted"); l.setWordWrap(True); lay.addWidget(l); return l
+
+    def row(self, lay, title, widget, hint=""):
+        lay.addSpacing(8)
+        l = QLabel(title); l.setBuddy(widget); lay.addWidget(l); lay.addWidget(widget)
+        return self.help(lay, hint) if hint else None
+
+    def check(self, lay, title, value, hint=""):
+        lay.addSpacing(8)
+        box = QCheckBox(title); box.setChecked(bool(value)); lay.addWidget(box)
+        if hint: self.help(lay, hint).setContentsMargins(25, 0, 0, 0)
+        return box
+
+    def sync_provider(self):
+        url = self.url.text().strip().rstrip("/")
+        i = self.provider.findData(url) if url else -1
+        self.provider.setCurrentIndex(i if i >= 0 else self.provider.count() - 1)
+        self.provider_hint.setText(f"Ключ берётся на {PROVIDERS[i][2]}" if 0 <= i < len(PROVIDERS)
+                                   else "Впиши адрес своего сервиса в поле «Адрес API».")
+
+    def pick_provider(self, index):
+        url = self.provider.itemData(index)
+        if url and url != self.url.text().strip().rstrip("/"):
+            self.url.setText(url)
+            # ключ от другого сервиса не подойдёт; при возврате к сохранённому адресу возвращаем прежний
+            if url == str(self.main.config.get("base_url", "")).rstrip("/"):
+                self.key.setText(self.main.api_key)
+            else:
+                self.key.clear(); self.key.setPlaceholderText("Вставь ключ этого сервиса")
+                self.provider_hint.setText(self.provider_hint.text() + ". Модель тоже поменяй: у каждого сервиса свои названия.")
+        elif not url:
+            self.url.setFocus(); self.url.selectAll()
 
     def wipe(self):
         if ask(self, "Удаление данных", "Будут удалены база правил, настройки и API-ключ. Приложение закроется. Продолжить?", "Удалить", "Отмена"):
             self.main.wipe_data(); self.reject()
 
+    def model_name(self):
+        return " ".join(self.model.currentText().split())
+
     def accept(self):
         if not valid_api_url(self.url.text()):
+            self.nav.setCurrentRow(0)
             info(self, "Адрес API", "Адрес должен начинаться с https://\n(http:// допустим только для localhost).")
+            return
+        if len(self.model_name()) > 120:
+            self.nav.setCurrentRow(0)
+            info(self, "Модель", "Слишком длинное название модели. Скопируй его с сайта сервиса.")
             return
         super().accept()
 
     def values(self):
-        return {"base_url": self.url.text().strip().rstrip("/"), "model": self.model.text().strip(),
+        name = self.model_name()
+        models = [x for x in [name, self.main.config.get("model")] + list(self.main.config.get("models") or []) if x]
+        return {"base_url": self.url.text().strip().rstrip("/"), "model": name, "models": list(dict.fromkeys(models))[:8],
                 "always_on_top": self.top.isChecked(), "voice_reply": self.voice.isChecked(),
                 "global_hotkey": self.hotkey.isChecked(), "max_context_chars": self.limit.value(),
                 "search_top_k": self.topk.value(), "history_messages": self.hist.value(),
-                "auto_update_days": self.days.value(), "answer_mode": self.mode.currentData(), "voice_model": self.vmodel.currentData(), "check_updates": self.updates.isChecked(), "instant_answer": self.instant.isChecked(), "theme": self.theme.currentData(),
+                "auto_update_days": self.days.value(), "answer_mode": self.mode.currentData(),
+                "voice_model": self.vmodel.currentData(), "check_updates": self.updates.isChecked(),
+                "instant_answer": self.instant.isChecked(), "theme": self.theme.currentData(),
                 "mini_opacity": self.opacity.value()}
 
 
@@ -1912,12 +2008,7 @@ class MainWindow(QMainWindow):
         self.mode_box = QComboBox(); self.mode_box.setToolTip("Длина ответа")
         for k, (name, _) in ANSWER_MODES.items(): self.mode_box.addItem(name, k)
         self.mode_box.currentIndexChanged.connect(self.apply_mode); head.addWidget(self.mode_box)
-        self.model_box = QComboBox(); self.model_box.setEditable(True); self.model_box.setInsertPolicy(QComboBox.NoInsert)
-        self.model_box.setMinimumWidth(150); self.model_box.setMaximumWidth(240)
-        self.model_box.setToolTip("Модель ИИ. Выбери из списка или впиши название и нажми Enter")
-        self.model_box.activated.connect(lambda _=0: self.apply_model(self.model_box.currentText()))
-        self.model_box.lineEdit().editingFinished.connect(lambda: self.apply_model(self.model_box.currentText()))
-        head.addWidget(self.model_box); head.addStretch(1)
+        head.addStretch(1)
         head.addWidget(self.icon_button("refresh", "Новый диалог", self.new_dialog))
         head.addWidget(self.icon_button("download", "Сохранить чат в файл", self.save_chat))
         self.mini_btn = self.icon_button("mini", "Мини-режим", self.toggle_mini); head.addWidget(self.mini_btn)
@@ -2023,32 +2114,15 @@ class MainWindow(QMainWindow):
         self.pages.addWidget(page); self.refresh_rules()
 
     def sync_quick(self):
-        """Подтягивает режим и модель из настроек в быстрые поля над чатом."""
+        """Подтягивает длину ответа из настроек в переключатель над чатом."""
         if not hasattr(self, "mode_box"): return
-        cur = str(self.config.get("model", "")).strip()
-        names = [cur] if cur else []
-        for x in self.config.get("models") or []:
-            if isinstance(x, str) and x.strip() and x not in names: names.append(x.strip())
-        self.mode_box.blockSignals(True); self.model_box.blockSignals(True)
+        self.mode_box.blockSignals(True)
         self.mode_box.setCurrentIndex(max(0, self.mode_box.findData(self.config.get("answer_mode", DEFAULT_MODE))))
-        self.model_box.clear(); self.model_box.addItems(names[:8]); self.model_box.setCurrentText(cur)
-        self.mode_box.blockSignals(False); self.model_box.blockSignals(False)
+        self.mode_box.blockSignals(False)
 
     def apply_mode(self):
         self.config["answer_mode"] = self.mode_box.currentData(); save_config(self.config)
         self.flash("Ответ: " + self.mode_box.currentText().lower())
-
-    def apply_model(self, text):
-        text = " ".join(str(text).split())
-        if not text or text == self.config.get("model"):
-            self.sync_quick(); return
-        if len(text) > 120 or any(ord(c) < 32 for c in text):
-            self.flash("Некорректное название модели"); self.sync_quick(); return
-        models = [text] + [x for x in (self.config.get("models") or []) if x != text]
-        old = self.config.get("model")
-        if old and old not in models: models.append(old)
-        self.config["model"] = text; self.config["models"] = models[:8]; save_config(self.config)
-        self.sync_quick(); self.flash("Модель: " + text)
 
     def build_fines_page(self):
         page = QWidget(); layout = QVBoxLayout(page); layout.setContentsMargins(0, 0, 0, 0); layout.setSpacing(12)
