@@ -22,7 +22,7 @@ def resource_path(name):
     return base / name
 
 
-APP_VERSION = "2.6.0"
+APP_VERSION = "2.7.0"
 APP_DIR = Path(os.getenv("APPDATA", str(Path.home()))) / "RMPAssistant"
 APP_DIR.mkdir(parents=True, exist_ok=True)
 MODELS_DIR = APP_DIR / "models"
@@ -158,7 +158,7 @@ def default_config():
     return {"api_key": "", "base_url": "https://api.openai.com/v1", "model": "gpt-4o-mini",
             "always_on_top": True, "voice_reply": False, "max_context_chars": 24000,
             "search_top_k": 8, "history_messages": 4, "theme": "dark", "mini_opacity": 92,
-            "global_hotkey": True, "auto_update_days": 7, "cfg_ver": 3, "voice_model": "small", "check_updates": True, "update_checked": 0, "update_info": None, "update_pending": "", "last_sync": "", "update_snooze": "", "instant_answer": True, "models": [],
+            "global_hotkey": True, "auto_update_days": 7, "cfg_ver": 3, "voice_model": "small", "check_updates": True, "update_checked": 0, "update_info": None, "update_pending": "", "last_sync": "", "update_snooze": "", "instant_answer": True, "models": [], "save_history": True,
             "consent_host": "", "answer_mode": DEFAULT_MODE, "quick_questions": list(DEFAULT_QUICK)}
 
 
@@ -272,6 +272,8 @@ def init_db():
             title TEXT NOT NULL, content TEXT NOT NULL, source TEXT DEFAULT '',
             updated_at TEXT DEFAULT CURRENT_TIMESTAMP)""")
         con.execute("CREATE INDEX IF NOT EXISTS idx_rules_source ON rules(source)")
+        con.execute("CREATE TABLE IF NOT EXISTS chats (id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT NOT NULL, "
+                    "updated_at TEXT NOT NULL, data TEXT NOT NULL)")
         try:
             con.executescript("""
             CREATE VIRTUAL TABLE IF NOT EXISTS rules_fts USING fts5(
@@ -290,6 +292,73 @@ def init_db():
             FTS_OK = True
         except sqlite3.Error:
             FTS_OK = False
+
+
+# ---------------------------------------------------------------- история диалогов
+MAX_CHATS = 200
+
+
+def chat_messages(messages):
+    """Что сохраняем: без ошибок и пустых ответов."""
+    return [m for m in messages if m.get("role") in ("user", "found", "assistant")
+            and (m["role"] == "found" or m.get("text"))]
+
+
+def save_chat_record(chat_id, messages):
+    """Сохраняет диалог, возвращает его id (None, если сохранять нечего)."""
+    msgs = chat_messages(messages)
+    first = next((m["text"] for m in msgs if m["role"] == "user"), "")
+    if not first: return chat_id
+    title = " ".join(first.split())[:90]
+    data = json.dumps(msgs, ensure_ascii=False)
+    now = datetime.now().isoformat(timespec="seconds")
+    with db() as con:
+        if chat_id is not None:
+            if con.execute("UPDATE chats SET updated_at=?, data=? WHERE id=?", (now, data, chat_id)).rowcount:
+                return chat_id
+        chat_id = con.execute("INSERT INTO chats(title,updated_at,data) VALUES (?,?,?)", (title, now, data)).lastrowid
+        con.execute("DELETE FROM chats WHERE id NOT IN (SELECT id FROM chats ORDER BY updated_at DESC, id DESC LIMIT ?)", (MAX_CHATS,))
+    return chat_id
+
+
+def list_chats(query=""):
+    """[(id, название, дата, число вопросов)], новые сверху."""
+    q = query.strip().lower()
+    with db() as con:
+        rows = con.execute("SELECT id,title,updated_at,data FROM chats ORDER BY updated_at DESC, id DESC").fetchall()
+    out = []
+    for cid, title, updated, data in rows:
+        msgs = parse_chat(data)
+        if q and q not in title.lower() and not any(q in str(m.get("text", "")).lower() for m in msgs):
+            continue
+        out.append((cid, title, updated, sum(1 for m in msgs if m["role"] == "user")))
+    return out
+
+
+def parse_chat(data):
+    try:
+        msgs = json.loads(data)
+        if not isinstance(msgs, list): return []
+        out = []
+        for m in msgs:
+            if not isinstance(m, dict): continue
+            if m.get("role") in ("user", "assistant") and isinstance(m.get("text"), str): out.append(m)
+            elif m.get("role") == "found" and isinstance(m.get("items"), list): out.append(m)
+        return out
+    except ValueError:
+        return []
+
+
+def load_chat_record(chat_id):
+    with db() as con:
+        row = con.execute("SELECT data FROM chats WHERE id=?", (chat_id,)).fetchone()
+    return parse_chat(row[0]) if row else []
+
+
+def delete_chats(chat_id=None):
+    with db() as con:
+        if chat_id is None: con.execute("DELETE FROM chats")
+        else: con.execute("DELETE FROM chats WHERE id=?", (chat_id,))
 
 
 STOP_WORDS = {"что", "как", "это", "для", "мне", "надо", "нужно", "делать", "если", "или", "при", "его", "она",
@@ -622,6 +691,9 @@ QListWidget#setnav { font-size:10.5pt; }
 QListWidget#setnav::item { padding:10px; border-radius:8px; color:$muted; }
 QListWidget#setnav::item:hover { background:$surface2; color:$text; }
 QListWidget#setnav::item:selected { background:$accent_dim; color:$text; }
+QListWidget#history::item { padding:11px 12px; border-bottom:1px solid $line; color:$text; }
+QListWidget#history::item:hover { background:$surface; }
+QListWidget#history::item:selected { background:$accent_dim; color:$text; }
 QFrame#foundBox { background:$surface; border:1px solid $line; border-radius:10px; }
 QFrame#errorBox { background:$surface; border:1px solid $err; border-radius:10px; }
 QFrame#banner { background:$surface; border:1px solid $line; border-radius:10px; }
@@ -706,6 +778,7 @@ ICONS = {
     "maxi": '<polyline points="15 3 21 3 21 9"/><polyline points="9 21 3 21 3 15"/><line x1="21" y1="3" x2="14" y2="10"/><line x1="3" y1="21" x2="10" y2="14"/>',
     "star": '<polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2"/>',
     "list": '<line x1="8" y1="6" x2="21" y2="6"/><line x1="8" y1="12" x2="21" y2="12"/><line x1="8" y1="18" x2="21" y2="18"/><line x1="3" y1="6" x2="3.01" y2="6"/><line x1="3" y1="12" x2="3.01" y2="12"/><line x1="3" y1="18" x2="3.01" y2="18"/>',
+    "clock": '<circle cx="12" cy="12" r="9"/><polyline points="12 7 12 12 15.5 14"/>',
     "search": '<circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/>',
 }
 
@@ -1334,6 +1407,8 @@ class SettingsDialog(QDialog):
         self.days = spin(0, 90, int(cfg.get("auto_update_days", 7))); self.days.setSpecialValueText("выкл")
         self.row(page, "Обновлять базу правил, раз в дней", self.days)
         self.updates = self.check(page, "Проверять новые версии программы", cfg.get("check_updates", True))
+        self.history = self.check(page, "Сохранять историю диалогов", cfg.get("save_history", True),
+                                  "Диалоги хранятся только на этом компьютере. Очистить можно на странице «История».")
         self.help(page, "Ключ хранится в защищённом хранилище Windows. Вопросы, история и выдержки из правил отправляются выбранному сервису.")
         wipe = QPushButton("Удалить все данные"); wipe.setObjectName("danger"); wipe.setAutoDefault(False); wipe.clicked.connect(self.wipe)
         page.addSpacing(8); page.addWidget(wipe, 0, Qt.AlignLeft)
@@ -1412,7 +1487,7 @@ class SettingsDialog(QDialog):
                 "search_top_k": self.topk.value(), "history_messages": self.hist.value(),
                 "auto_update_days": self.days.value(), "answer_mode": self.mode.currentData(),
                 "voice_model": self.vmodel.currentData(), "check_updates": self.updates.isChecked(),
-                "instant_answer": self.instant.isChecked(), "theme": self.theme.currentData(),
+                "instant_answer": self.instant.isChecked(), "save_history": self.history.isChecked(), "theme": self.theme.currentData(),
                 "mini_opacity": self.opacity.value()}
 
 
@@ -1468,7 +1543,7 @@ class ChatView(QScrollArea):
 
     @staticmethod
     def body_html(text, streaming, t):
-        if not text: return f'<span style="color:{t["muted"]}">Ищу в правилах…</span>'
+        if not text: return f'<span style="color:{t["muted"]}">Жду ответ нейросети…</span>'
         h = md_to_html(text, t)
         return h + (f'<span style="color:{t["muted"]}">▍</span>' if streaming else "")
 
@@ -1795,6 +1870,8 @@ class MainWindow(QMainWindow):
         self.config = load_config()
         self.api_key = self.config.get("api_key", "")        # ключ из хранилища Windows читается после показа окна
         self.theme = THEMES.get(self.config.get("theme"), THEMES["dark"])
+        self.chat_id = None; self.old_workers = []; self.wait_since = 0.0
+        self.wait_timer = QTimer(self); self.wait_timer.setInterval(1000); self.wait_timer.timeout.connect(self.show_waiting)
         self.worker = self.fetcher = self.voice_worker = self.speak_worker = self.prewarm_worker = self.dl_worker = self.upd_check = self.upd_dl = self.update_info = None
         self.mic_on = False; self.voice_ready = False; self.dict_gen = 0
         self.messages = []
@@ -1820,7 +1897,7 @@ class MainWindow(QMainWindow):
         names.addWidget(b1); names.addWidget(b2); logo.addLayout(names); logo.addStretch(1)
         sl.addLayout(logo); sl.addSpacing(22)
         self.nav_btns = []
-        for text, icon, idx in (("Помощник", "chat", 0), ("База правил", "book", 1), ("Штрафы", "list", 2), ("О программе", "info", 3)):
+        for text, icon, idx in (("Помощник", "chat", 0), ("База правил", "book", 1), ("Штрафы", "list", 2), ("История", "clock", 3), ("О программе", "info", 4)):
             b = QPushButton("  " + text); b.setObjectName("nav"); b.setCheckable(True); b.setCursor(Qt.PointingHandCursor)
             self.ic(b, icon, "nav"); b.clicked.connect(lambda _=False, i=idx: self.switch_page(i))
             sl.addWidget(b); self.nav_btns.append(b)
@@ -1836,7 +1913,7 @@ class MainWindow(QMainWindow):
         content = QWidget(); cl = QVBoxLayout(content); cl.setContentsMargins(28, 20, 28, 16)
         self.pages = QStackedWidget(); cl.addWidget(self.pages)
         outer.addWidget(content, 1)
-        self.build_chat_page(); self.build_rules_page(); self.build_fines_page(); self.build_info_page()
+        self.build_chat_page(); self.build_rules_page(); self.build_fines_page(); self.build_history_page(); self.build_info_page()
         self.sync_quick()
         self.apply_theme()
         self.switch_page(0)
@@ -2172,6 +2249,75 @@ class MainWindow(QMainWindow):
         if data and str(data[4]).startswith("https://"): QDesktopServices.openUrl(QUrl(data[4]))
         else: self.flash("У этого штрафа нет ссылки на источник")
 
+    def build_history_page(self):
+        page = QWidget(); layout = QVBoxLayout(page); layout.setContentsMargins(0, 0, 0, 0); layout.setSpacing(12)
+        title = QLabel("История"); title.setObjectName("h1"); layout.addWidget(title)
+        self.hist_search = QLineEdit(); self.hist_search.setPlaceholderText("Поиск по вопросам и ответам")
+        self.hist_search.setClearButtonEnabled(True); self.hist_search.textChanged.connect(lambda _: self.refresh_history())
+        layout.addWidget(self.hist_search)
+        self.hist_list = QListWidget(); self.hist_list.setObjectName("history")
+        self.hist_list.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff); self.hist_list.setTextElideMode(Qt.ElideRight)
+        self.hist_list.setVerticalScrollMode(QListWidget.ScrollPerPixel)
+        self.hist_list.itemDoubleClicked.connect(lambda _: self.open_history()); layout.addWidget(self.hist_list, 1)
+        row = QHBoxLayout(); row.setSpacing(8)
+        opn = QPushButton("Открыть"); opn.setObjectName("ghost"); opn.clicked.connect(self.open_history); row.addWidget(opn)
+        dele = QPushButton("Удалить"); dele.setObjectName("ghost"); dele.clicked.connect(self.delete_history); row.addWidget(dele)
+        row.addStretch(1)
+        clear = QPushButton("Очистить всё"); clear.setObjectName("danger"); clear.clicked.connect(self.clear_history); row.addWidget(clear)
+        layout.addLayout(row)
+        self.pages.addWidget(page)
+
+    def refresh_history(self):
+        self.hist_list.clear()
+        try:
+            chats = list_chats(self.hist_search.text())
+        except sqlite3.Error as e:
+            chats = []; self.flash(f"Не удалось прочитать историю: {e}")
+        for cid, title, updated, count in chats:
+            try: when = datetime.fromisoformat(updated).strftime("%d.%m.%Y %H:%M")
+            except ValueError: when = updated
+            it = QListWidgetItem(f"{title}\n{when}, вопросов: {count}"); it.setData(Qt.UserRole, cid); self.hist_list.addItem(it)
+        if not chats:
+            it = QListWidgetItem("Ничего не найдено." if self.hist_search.text().strip() else "Здесь появятся твои диалоги.")
+            it.setFlags(Qt.NoItemFlags); self.hist_list.addItem(it)
+
+    def selected_chat_id(self):
+        it = self.hist_list.currentItem()
+        cid = it.data(Qt.UserRole) if it else None
+        if cid is None: self.flash("Сначала выбери диалог")
+        return cid
+
+    def remember_chat(self):
+        if not self.config.get("save_history", True): return
+        try:
+            self.chat_id = save_chat_record(self.chat_id, self.messages)
+        except sqlite3.Error as e:
+            self.flash(f"Не удалось сохранить диалог: {e}")
+
+    def open_history(self):
+        cid = self.selected_chat_id()
+        if cid is None: return
+        if cid != self.chat_id:
+            self.abort_answer(); self.remember_chat()
+            msgs = load_chat_record(cid)
+            if not msgs:
+                self.flash("Диалог не открылся: запись повреждена"); return
+            self.messages = msgs; self.chat_id = cid
+        self.switch_page(0); self.render_chat()
+
+    def delete_history(self):
+        cid = self.selected_chat_id()
+        if cid is None: return
+        if not ask(self, "Удаление диалога", "Удалить выбранный диалог?", "Удалить", "Отмена"): return
+        if cid == self.chat_id:
+            self.abort_answer(); self.messages = []; self.chat_id = None; self.render_chat()
+        delete_chats(cid); self.refresh_history()
+
+    def clear_history(self):
+        if not ask(self, "Очистить историю", "Удалить все сохранённые диалоги?", "Удалить", "Отмена"): return
+        self.abort_answer(); self.messages = []; self.chat_id = None; self.render_chat()
+        delete_chats(); self.refresh_history()
+
     def build_info_page(self):
         page = QWidget(); layout = QVBoxLayout(page); layout.setContentsMargins(0, 0, 0, 0); layout.setSpacing(0)
         title = QLabel("О программе"); title.setObjectName("h1"); layout.addWidget(title); layout.addSpacing(18)
@@ -2201,6 +2347,7 @@ class MainWindow(QMainWindow):
         self.refresh_icons()
         if index == 1: self.refresh_rules()
         if index == 2: self.refresh_fines()
+        if index == 3: self.refresh_history()
 
     def set_question(self, text):
         self.question.setText(text); self.question.setFocus()
@@ -2240,7 +2387,7 @@ class MainWindow(QMainWindow):
             self.question.clear()
             self.messages.append({"role": "user", "text": q, "ts": ts, "skip": True})
             self.messages.append({"role": "found", "items": found, "note": note, "ts": ts})
-            self.render_chat(); return
+            self.render_chat(); self.remember_chat(); return
         if not self.ensure_consent(): return
         wait = MIN_ASK_INTERVAL - (time.monotonic() - self.last_ask)
         if wait > 0:
@@ -2255,7 +2402,8 @@ class MainWindow(QMainWindow):
         self.messages.append({"role": "user", "text": q, "ts": ts})
         if found: self.messages.append({"role": "found", "items": found, "ts": ts})
         self.messages.append({"role": "assistant", "text": "", "ts": ts})
-        self.set_busy(True); self.render_chat()
+        self.set_busy(True); self.render_chat(); self.remember_chat()
+        self.wait_since = time.monotonic(); self.wait_timer.start()
         self.worker = AskWorker(q, category, self.config, self.api_key, context, history)
         self.worker.chunk.connect(self.on_chunk); self.worker.ok.connect(self.on_ok)
         self.worker.stopped.connect(self.on_stopped); self.worker.fail.connect(self.on_fail)
@@ -2272,33 +2420,63 @@ class MainWindow(QMainWindow):
         self.icon_refs = [r for r in self.icon_refs if r[0] is not self.send_btn]
         self.ic(self.send_btn, "stop" if busy else "send", "onaccent")
 
+    def show_waiting(self):
+        """Пока нейросеть молчит, показывает, сколько уже ждём."""
+        last = self.messages[-1] if self.messages else None
+        if not self.busy or not last or last["role"] != "assistant" or last["text"]:
+            self.wait_timer.stop(); return
+        sec = int(time.monotonic() - self.wait_since)
+        text = f"Жду ответ нейросети… {sec} с"
+        if sec >= 25: text += "<br>Долго? Нажми «Стоп» и смени модель или сервис в настройках."
+        body = getattr(self.chat, "last_body", None)
+        if body is not None:
+            try: body.setText(f'<span style="color:{self.theme["muted"]}">{text}</span>')
+            except RuntimeError: pass
+
     def on_chunk(self, s):
+        if self.stale_signal(): return
         self.messages[-1]["text"] += s
         if not self.render_timer.isActive(): self.render_timer.start()
 
     def on_ok(self, text):
+        if self.stale_signal(): return
         self.messages[-1]["text"] = text
-        self.set_busy(False); self.render_chat()
+        self.set_busy(False); self.render_chat(); self.remember_chat()
         if self.config.get("voice_reply"): self.speak(text)
 
     def on_stopped(self, text):
+        if self.stale_signal(): return
         if text.strip():
             self.messages[-1]["text"] = text + "\n\n*(остановлено)*"; self.messages[-1]["skip"] = True
         else:
             self.messages.pop()
-        self.set_busy(False); self.render_chat()
+        self.set_busy(False); self.render_chat(); self.remember_chat()
 
     def on_fail(self, err):
+        if self.stale_signal(): return
         if self.messages and self.messages[-1]["role"] == "assistant" and not self.messages[-1]["text"]:
             self.messages.pop()
         for m in reversed(self.messages):
             if m["role"] == "user": m["skip"] = True; break
         self.messages.append({"role": "error", "text": err})
-        self.set_busy(False); self.render_chat()
+        self.set_busy(False); self.render_chat(); self.remember_chat()
+
+    def abort_answer(self):
+        """Обрывает текущий ответ так, чтобы его поздние сигналы не попали в другой диалог."""
+        if not self.busy: return
+        w, self.worker = self.worker, None
+        if w:
+            w.cancel()
+            if not w.wait(1500): self.old_workers.append(w)
+        self.set_busy(False)
+
+    def stale_signal(self):
+        sender = self.sender()
+        return sender is not None and sender is not self.worker
 
     def new_dialog(self):
-        if self.busy and self.worker: self.worker.cancel(); self.worker.wait(1500)
-        self.messages.clear(); self.set_busy(False); self.render_chat()
+        self.abort_answer(); self.remember_chat()
+        self.messages = []; self.chat_id = None; self.set_busy(False); self.render_chat()
 
     def save_chat(self):
         if not self.messages: return
@@ -2670,7 +2848,7 @@ class MainWindow(QMainWindow):
             pass
         if self.voice_worker and self.voice_worker.isRunning():
             self.voice_worker.stop(); self.voice_worker.wait(3000)
-        for w in (self.worker, self.fetcher, self.dl_worker, self.upd_dl):
+        for w in (self.worker, *self.old_workers, self.fetcher, self.dl_worker, self.upd_dl):
             if w and w.isRunning():
                 w.cancel(); w.wait(1500)
         for w in (self.upd_check, self.prewarm_worker, self.speak_worker):
