@@ -22,7 +22,7 @@ def resource_path(name):
     return base / name
 
 
-APP_VERSION = "2.5.0"
+APP_VERSION = "2.5.1"
 APP_DIR = Path(os.getenv("APPDATA", str(Path.home()))) / "RMPAssistant"
 APP_DIR.mkdir(parents=True, exist_ok=True)
 MODELS_DIR = APP_DIR / "models"
@@ -158,7 +158,7 @@ def default_config():
     return {"api_key": "", "base_url": "https://api.openai.com/v1", "model": "gpt-4o-mini",
             "always_on_top": True, "voice_reply": False, "max_context_chars": 24000,
             "search_top_k": 8, "history_messages": 4, "theme": "dark", "mini_opacity": 92,
-            "global_hotkey": True, "auto_update_days": 7, "cfg_ver": 3, "voice_model": "small", "check_updates": True, "update_checked": 0, "update_info": None, "update_pending": "", "last_sync": "", "update_snooze": "", "instant_answer": True,
+            "global_hotkey": True, "auto_update_days": 7, "cfg_ver": 3, "voice_model": "small", "check_updates": True, "update_checked": 0, "update_info": None, "update_pending": "", "last_sync": "", "update_snooze": "", "instant_answer": True, "models": [],
             "consent_host": "", "answer_mode": DEFAULT_MODE, "quick_questions": list(DEFAULT_QUICK)}
 
 
@@ -1741,6 +1741,7 @@ class MainWindow(QMainWindow):
         self.pages = QStackedWidget(); cl.addWidget(self.pages)
         outer.addWidget(content, 1)
         self.build_chat_page(); self.build_rules_page(); self.build_fines_page(); self.build_info_page()
+        self.sync_quick()
         self.apply_theme()
         self.switch_page(0)
         self.local_shortcut = QShortcut(QKeySequence("Ctrl+Shift+Space"), self)
@@ -1907,7 +1908,16 @@ class MainWindow(QMainWindow):
         self.role_label = QLabel("Роль"); self.role_label.setObjectName("muted"); head.addWidget(self.role_label)
         self.category = QComboBox(); self.category.setMinimumWidth(190)
         for name, description in CATEGORIES: self.category.addItem(name, description)
-        head.addWidget(self.category); head.addStretch(1)
+        head.addWidget(self.category)
+        self.mode_box = QComboBox(); self.mode_box.setToolTip("Длина ответа")
+        for k, (name, _) in ANSWER_MODES.items(): self.mode_box.addItem(name, k)
+        self.mode_box.currentIndexChanged.connect(self.apply_mode); head.addWidget(self.mode_box)
+        self.model_box = QComboBox(); self.model_box.setEditable(True); self.model_box.setInsertPolicy(QComboBox.NoInsert)
+        self.model_box.setMinimumWidth(150); self.model_box.setMaximumWidth(240)
+        self.model_box.setToolTip("Модель ИИ. Выбери из списка или впиши название и нажми Enter")
+        self.model_box.activated.connect(lambda _=0: self.apply_model(self.model_box.currentText()))
+        self.model_box.lineEdit().editingFinished.connect(lambda: self.apply_model(self.model_box.currentText()))
+        head.addWidget(self.model_box); head.addStretch(1)
         head.addWidget(self.icon_button("refresh", "Новый диалог", self.new_dialog))
         head.addWidget(self.icon_button("download", "Сохранить чат в файл", self.save_chat))
         self.mini_btn = self.icon_button("mini", "Мини-режим", self.toggle_mini); head.addWidget(self.mini_btn)
@@ -2011,6 +2021,34 @@ class MainWindow(QMainWindow):
         delete = QPushButton("  Удалить"); delete.setObjectName("danger"); self.ic(delete, "trash", "err"); delete.clicked.connect(self.delete_selected_rule); bottom.addWidget(delete)
         bottom.addStretch(1); layout.addLayout(bottom)
         self.pages.addWidget(page); self.refresh_rules()
+
+    def sync_quick(self):
+        """Подтягивает режим и модель из настроек в быстрые поля над чатом."""
+        if not hasattr(self, "mode_box"): return
+        cur = str(self.config.get("model", "")).strip()
+        names = [cur] if cur else []
+        for x in self.config.get("models") or []:
+            if isinstance(x, str) and x.strip() and x not in names: names.append(x.strip())
+        self.mode_box.blockSignals(True); self.model_box.blockSignals(True)
+        self.mode_box.setCurrentIndex(max(0, self.mode_box.findData(self.config.get("answer_mode", DEFAULT_MODE))))
+        self.model_box.clear(); self.model_box.addItems(names[:8]); self.model_box.setCurrentText(cur)
+        self.mode_box.blockSignals(False); self.model_box.blockSignals(False)
+
+    def apply_mode(self):
+        self.config["answer_mode"] = self.mode_box.currentData(); save_config(self.config)
+        self.flash("Ответ: " + self.mode_box.currentText().lower())
+
+    def apply_model(self, text):
+        text = " ".join(str(text).split())
+        if not text or text == self.config.get("model"):
+            self.sync_quick(); return
+        if len(text) > 120 or any(ord(c) < 32 for c in text):
+            self.flash("Некорректное название модели"); self.sync_quick(); return
+        models = [text] + [x for x in (self.config.get("models") or []) if x != text]
+        old = self.config.get("model")
+        if old and old not in models: models.append(old)
+        self.config["model"] = text; self.config["models"] = models[:8]; save_config(self.config)
+        self.sync_quick(); self.flash("Модель: " + text)
 
     def build_fines_page(self):
         page = QWidget(); layout = QVBoxLayout(page); layout.setContentsMargins(0, 0, 0, 0); layout.setSpacing(12)
@@ -2490,7 +2528,7 @@ class MainWindow(QMainWindow):
             self.api_key = new_key
             self.config.update(vals); save_config(self.config)
             self.apply_window_flags(); self.show()
-            self.apply_theme(); self.register_hotkey(); self.prewarm()
+            self.apply_theme(); self.register_hotkey(); self.prewarm(); self.sync_quick()
             if self.mini: self.setWindowOpacity(self.config["mini_opacity"] / 100)
 
     def refresh_status(self):
