@@ -1,3 +1,4 @@
+import math
 import sys, os, json, sqlite3, html, re, time, ipaddress, socket, hashlib, tempfile, subprocess, shutil
 from contextlib import contextmanager
 from datetime import datetime, timedelta
@@ -22,7 +23,7 @@ def resource_path(name):
     return base / name
 
 
-APP_VERSION = "2.8.0"
+APP_VERSION = "2.9.0"
 APP_DIR = Path(os.getenv("APPDATA", str(Path.home()))) / "RMPAssistant"
 APP_DIR.mkdir(parents=True, exist_ok=True)
 MODELS_DIR = APP_DIR / "models"
@@ -38,18 +39,30 @@ MIN_ASK_INTERVAL = 2.5              # секунд между запросами
 SMALL_BASE_CHARS = 40_000           # база меньше этого уходит в запрос целиком
 
 CATEGORIES = [
-    ("Общие правила", "Ключевые правила проекта"),
+    ("Общие правила", "Ключевые правила проекта и выборы"),
+    ("RP-ситуации", "Ограбления, похищения, налёты, события, мероприятия"),
+    ("Крайм", "Криминальные организации и войны"),
+    ("Семьи и союзы", "Правила семей и союзов"),
+    ("Лидер", "Обязанности лидеров"),
+    ("Администрация", "Обязанности администраторов и проверки на читы"),
     ("Госструктуры", "Общие правила государственных организаций"),
     ("Законодательство", "УК, КоАП, процессуальный и другие кодексы"),
     ("Полиция", "Задержания, розыск, обязанности"),
-    ("Адвокатура", "Права и юридическая помощь"),
-    ("Крайм", "Правила криминальных организаций"),
-    ("Прокуратура", "Проверки и надзор"),
+    ("ГИБДД", "Дорожная полиция и проверки на дороге"),
+    ("Росгвардия", "Полномочия Росгвардии"),
     ("ФСБ", "Полномочия и специальные ситуации"),
-    ("Модератор", "Права и обязанности модераторов"),
-    ("Администратор", "Права и обязанности администрации"),
-    ("RP-ситуации", "Разбор игровых ситуаций"),
+    ("ФСИН", "Тюрьма и конвой"),
+    ("Армия", "Воинская служба и охраняемые объекты"),
+    ("Прокуратура", "Проверки и надзор"),
+    ("Следственный комитет", "Следствие и уголовные дела"),
+    ("Суд", "Судебная власть"),
+    ("Адвокатура", "Права и юридическая помощь"),
+    ("Правительство", "Органы власти и законодательное собрание"),
+    ("Больница", "Медики и помощь пострадавшим"),
+    ("СМИ", "Москва Live: эфиры и объявления"),
+    ("ЦОДД", "Организация дорожного движения и эвакуация"),
 ]
+OLD_CATEGORIES = {"Модератор": "Администрация", "Администратор": "Администрация"}
 
 SYSTEM_BASE = """Ты — RMRP Assistant, помощник игрока на RMRP, сервер «Патрики».
 Игрок описывает игровую ситуацию и спрашивает, как действовать за выбранную роль (раздел).
@@ -110,41 +123,80 @@ def system_prompt(mode):
 FORUM = "https://forum.rmrp.ru"
 T = lambda slug: f"{FORUM}/threads/{slug}/"
 F = lambda slug: f"{FORUM}/forums/{slug}/"
-# (раздел базы, ссылка). Ссылка на тему — читается целиком; ссылка на раздел форума — читаются все темы в нём.
+# (раздел базы, ссылка). Ссылка на тему — читается целиком; ссылка на раздел форума — читаются темы с правилами и уставами.
+PRESET_VER = 2      # увеличить, когда в списке появляются новые источники
 RMRP_PRESET = [
     ("Общие правила", T("pravila-proekta.42266")),
     ("Общие правила", T("pravila-predvybornoj-agitacii-i-vyborov.73228")),
+    ("Общие правила", T("pravila-ispolzovanija-marketplejsa-blueberries.123660")),
+    ("RP-ситуации", T("pravila-ograblenij-igrokov.42273")),
+    ("RP-ситуации", T("pravila-ograblenij-i-postavok.42269")),
+    ("RP-ситуации", T("pravila-poxischenij-igrokov.42261")),
+    ("RP-ситуации", T("pravila-naletov.42265")),
+    ("RP-ситуации", T("pravila-kriminalnyx-sobytij.42267")),
+    ("RP-ситуации", T("pravila-napadenija-i-oborony-federalnoj-tjurmy.42270")),
+    ("RP-ситуации", T("pravila-meroprijatij.42346")),
+    ("Семьи и союзы", T("pravila-semej.42254")),
+    ("Семьи и союзы", T("pravila-sojuzov.42347")),
+    ("Семьи и союзы", T("pravila-podachi-zajavki-na-registraciju-semi.58228")),
+    ("Лидер", T("pravila-i-objazannosti-liderov.42252")),
+    ("Администрация", T("pravila-i-objazannosti-administratorov.42275")),
+    ("Администрация", T("pravila-proverok-na-chity.42253")),
     ("Госструктуры", T("osnovnye-pravila-gosudarstvennyx-organizacij.42255")),
-    ("Госструктуры", T("pravila-sudebnoj-vlasti.42278")),
     ("Госструктуры", T("titulnye-rajony-gosudarstvennyx-organizacij.42277")),
     ("Госструктуры", T("pravila-rejdov.42257")),
     ("Госструктуры", T("pravila-doprosov.42256")),
+    ("Суд", T("pravila-sudebnoj-vlasti.42278")),
     ("Прокуратура", T("pravila-sledstvennogo-komiteta-i-prokuratury.101487")),
     ("Крайм", T("osnovnye-pravila-kriminalnyx-organizacij.42258")),
     ("Крайм", T("titulnye-territorii-kriminalnyx-organizacij.42276")),
     ("Крайм", T("pravila-vojny.42260")),
     ("Крайм", T("pravila-vojny-za-biznes.42268")),
     ("Крайм", T("pravila-vojny-za-airdrop.42264")),
+    ("Крайм", T("pravila-vojny-za-kraz.42263")),
     ("Законодательство", F("laws")),
     # Сервер «Патрики»
     ("Полиция", F("upravlenie-vnutrennix-del-po-cao-policija.277")),
-    ("Полиция", F("upravlenie-gibdd-dorozhnaja-policija.289")),
-    ("Полиция", F("rosgvardija.271")),
+    ("ГИБДД", F("upravlenie-gibdd-dorozhnaja-policija.289")),
+    ("Росгвардия", F("rosgvardija.271")),
     ("ФСБ", F("federalnaja-sluzhba-bezopasnosti.269")),
+    ("ФСИН", F("federalnaja-sluzhba-ispolnenija-nakazanij.330")),
+    ("Армия", F("armija.274")),
     ("Прокуратура", F("prokuratura.260")),
-    ("Прокуратура", F("sledstvennyj-komitet-rossii.327")),
+    ("Следственный комитет", F("sledstvennyj-komitet-rossii.327")),
+    ("Суд", F("sudebnaja-vlast.262")),
     ("Адвокатура", F("advokatura.259")),
     ("Госструктуры", F("oficialnyj-portal-gos-struktur.255")),
-    ("Госструктуры", F("pravitelstvo.256")),
-    ("Госструктуры", F("armija.274")),
-    ("Госструктуры", F("federalnaja-sluzhba-ispolnenija-nakazanij.330")),
-    ("Госструктуры", F("centr-organizacii-dorozhnogo-dvizhenija-codd.488")),
-    ("Госструктуры", F("sudebnaja-vlast.262")),
+    ("Госструктуры", F("federalnaja-sluzhba-oxrany.328")),
+    ("Правительство", F("pravitelstvo.256")),
+    ("Правительство", F("ispolnitelnaja-vlast.258")),
+    ("Правительство", F("zakonodatelnaja-vlast.372")),
+    ("Больница", F("gorodskaja-bolnica-no-3-istoricheskij-r-n.280")),
+    ("Больница", F("gorodskaja-bolnica-no-7-centralnyj-r-n.286")),
+    ("СМИ", F("moskva-live.283")),
+    ("ЦОДД", F("centr-organizacii-dorozhnogo-dvizhenija-codd.488")),
     ("Крайм", F("chop-sindikat.293")),
     ("Крайм", F("kafe-bakshish.296")),
     ("Крайм", F("sto-belozerskie.294")),
     ("Крайм", F("klub-nochnye-volki.295")),
 ]
+# В разделах организаций кроме уставов лежат заявления, жалобы и отчёты: они портят поиск.
+RULE_SLUG = re.compile(r"ustav|pravil|polozhen|reglament|kodeks|zakon|instrukc|porjad|objazann|ierarx|nakazan")
+JUNK_SLUG = re.compile(r"zapros|zajav|zhalob|otchet|otchjot|raport|isk-|obraschen|sobesedov|biografi|proverk")
+SOLID_SLUG = re.compile(r"^(sk-rossii-)?(pravil|polozhen|reglament)")
+
+
+def is_junk_thread(url):
+    m = re.search(r"/threads/([a-z0-9\-_]+)\.\d+", url)
+    return bool(m) and bool(JUNK_SLUG.search(m.group(1))) and not SOLID_SLUG.search(m.group(1))
+
+
+def pick_threads(section_url, slugs):
+    """Из тем раздела оставляет правила и уставы. В разделе законов берётся всё, кроме явного мусора."""
+    laws = "/forums/laws/" in section_url
+    return [x for x in slugs if not is_junk_thread(f"/threads/{x}") and (laws or RULE_SLUG.search(x))]
+
+
 PRESET_URLS = {u for _, u in RMRP_PRESET}
 
 DEFAULT_QUICK = [
@@ -158,7 +210,7 @@ def default_config():
     return {"api_key": "", "base_url": "https://api.openai.com/v1", "model": "gpt-4o-mini",
             "always_on_top": True, "voice_reply": False, "max_context_chars": 24000,
             "search_top_k": 8, "history_messages": 4, "theme": "dark", "mini_opacity": 92,
-            "global_hotkey": True, "auto_update_days": 7, "cfg_ver": 3, "voice_model": "small", "check_updates": True, "update_checked": 0, "update_info": None, "update_pending": "", "last_sync": "", "update_snooze": "", "instant_answer": True, "models": [], "save_history": True, "text_size": "normal",
+            "global_hotkey": True, "auto_update_days": 7, "cfg_ver": 3, "voice_model": "small", "check_updates": True, "update_checked": 0, "update_info": None, "update_pending": "", "last_sync": "", "update_snooze": "", "instant_answer": True, "models": [], "save_history": True, "text_size": "normal", "preset_ver": 0,
             "consent_host": "", "answer_mode": DEFAULT_MODE, "quick_questions": list(DEFAULT_QUICK)}
 
 
@@ -272,6 +324,8 @@ def init_db():
             title TEXT NOT NULL, content TEXT NOT NULL, source TEXT DEFAULT '',
             updated_at TEXT DEFAULT CURRENT_TIMESTAMP)""")
         con.execute("CREATE INDEX IF NOT EXISTS idx_rules_source ON rules(source)")
+        for old, new in OLD_CATEGORIES.items():
+            con.execute("UPDATE rules SET category=? WHERE category=?", (new, old))
         con.execute("CREATE TABLE IF NOT EXISTS chats (id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT NOT NULL, "
                     "updated_at TEXT NOT NULL, data TEXT NOT NULL)")
         try:
@@ -394,33 +448,6 @@ def stem(w):
     return w[:5] if len(w) > 5 else (w[:4] if len(w) > 4 else w)
 
 
-def fts_query(question):
-    seen, parts = set(), []
-    for w in tokens(question):
-        s = stem(w)
-        if s not in seen:
-            seen.add(s); parts.append(f'"{s}"*')
-    return " OR ".join(parts[:25])
-
-
-def fts_candidates(con, question, category, n):
-    if not FTS_OK:
-        return []
-    q = fts_query(question)
-    if not q:
-        return []
-    try:
-        rows = con.execute(
-            "SELECT r.category,r.title,r.content,r.source, bm25(rules_fts,4.0,1.0) AS s "
-            "FROM rules_fts JOIN rules r ON r.id=rules_fts.rowid WHERE rules_fts MATCH ? ORDER BY s LIMIT ?",
-            (q, n * 3)).fetchall()
-    except sqlite3.Error:
-        return []
-    bonus = lambda r: 1.0 if r[0] == category else 0.3 if r[0] == "Общие правила" else 0.0
-    rows.sort(key=lambda r: r[4] - bonus(r))
-    return [r[:4] for r in rows]
-
-
 def fallback_candidates(con, question, category):
     rows = con.execute("SELECT category,title,content,source FROM rules ORDER BY id").fetchall()
     q = {stem(w) for w in tokens(question)}
@@ -441,7 +468,7 @@ def build_context(question, category, limit, topk):
         if chars <= min(SMALL_BASE_CHARS, limit):
             rows = con.execute("SELECT category,title,content,source FROM rules ORDER BY id").fetchall()
             return "\n\n".join(fmt(r) for r in rows), n, n
-        rows = fts_candidates(con, question, category, topk) or fallback_candidates(con, question, category)
+        rows = search_blocks(con, question, category, max(topk * 3, 20))[0] or fallback_candidates(con, question, category)
     picked, size = [], 0
     for r in rows:
         if len(picked) >= topk:
@@ -570,33 +597,179 @@ def search_fines(rows, query, category=""):
     return [r for _, r in out]
 
 
+# ---------------------------------------------------------------- умный поиск по правилам
+SEARCH_WEAK = {"игрок", "игрока", "человек", "меня", "какой", "какие", "какая", "какое", "наказание", "штраф", "штрафы", "будет",
+               "получит", "получу", "сделать", "сделал", "делать", "случае", "правила", "правило", "сколько", "почему", "именно",
+               "специально", "просто", "теперь", "такое", "который", "меня", "него", "свой", "этот", "тогда", "время"}
+ENDINGS = tuple(sorted((
+    "иями ями ами ыми ими его ого ему ому ешь ете ет ют ут ят ат ла ло ли л ал ял ил ыл ала яла ила али яли или "
+    "ать ять ить еть уть ыть ти чь ает яет ует уют аю яю ую ой ей ий ый ая яя ое ее ые ие ую юю ом ем ам ям ах ях ов ев "
+    "ию ью ия ья ии ии а я о е и ы у ю ь й").split(), key=len, reverse=True))
+# начало слова из вопроса -> что ещё искать в правилах (игровой жаргон и разговорные слова)
+SYNONYMS = (
+    (("убил", "убив", "убий", "убит", "убью", "застрел", "пристрел", "расстрел"), ("убийств", "убить", "убива", "dm", "deathmatch", "урон")),
+    (("дм", "dm"), ("dm", "deathmatch", "убийств", "урон")),
+    (("рк", "rk", "отомст", "месть", "мстит"), ("rk", "revenge", "мести", "месть", "nlr")),
+    (("пг", "pg"), ("pg", "powergaming")),
+    (("мг", "mg", "дискорд", "discord", "ooc", "ооц"), ("mg", "metagaming", "ooc")),
+    (("дб", "db", "сбил", "сбив", "наехал", "наезд", "задавил", "давит"), ("db", "driveby", "наезд", "сбива", "дтп")),
+    (("тк", "tk"), ("tk", "teamkill")),
+    (("ск", "sk", "спавн"), ("sk", "spawnkill", "spawn")),
+    (("зз",), ("зелен",)),
+    (("машин", "тачк", "авто", "тс"), ("транспорт", "автомоб", "авто")),
+    (("угон", "угнал", "угоня"), ("угон", "хищени", "взлом")),
+    (("ограб", "грабит", "грабя"), ("ограбл", "ограбит", "грабеж", "разбой")),
+    (("похит", "похищ", "украл"), ("похищ", "похитит")),
+    (("связа", "наручн", "повязал"), ("связыв", "связан", "наручн")),
+    (("коп", "мент", "полицейск", "пдшник"), ("полиц", "сотрудник")),
+    (("гаи", "дпс", "гибдд"), ("гибдд", "дпс", "инспектор")),
+    (("задерж", "арест", "повяз", "приняли"), ("задерж", "арест")),
+    (("обыск", "досмотр", "шмон"), ("обыск", "досмотр")),
+    (("взятк", "подкуп", "взяточ"), ("взятк", "взяточ", "подкуп")),
+    (("оруж", "ствол", "пистолет", "автомат", "калаш"), ("оружи", "оружейн", "огнестр")),
+    (("стрел", "стрельб", "выстрел"), ("стрельб", "огонь", "огнестр", "оружи")),
+    (("нарко", "трав"), ("наркот",)),
+    (("матом", "матер", "обозв", "оскорб", "послал"), ("оскорб", "нецензур", "матерн")),
+    (("чит", "макрос", "читер"), ("читы", "читов", "стороннег", "макрос")),
+    (("баг", "багоюз", "дюп"), ("багоюз", "баг", "недоработ")),
+    (("семь", "семе", "фам"), ("семья", "семьи", "семей", "семь")),
+    (("права",), ("права", "разъясн", "зачита", "миранд")),
+    (("скорост", "превыс", "гонял"), ("скорост", "превыш")),
+    (("красн", "светофор"), ("светофор", "красн", "запрещающ", "сигнал")),
+    (("пьян", "алкогол", "бухой"), ("опьянен", "алкогол")),
+    (("документ", "паспорт", "удостов", "ксив"), ("документ", "паспорт", "удостовер")),
+    (("вышел", "выйти", "ливнул", "лив", "выход"), ("выход", "покинуть", "покинул", "leave")),
+    (("ник",), ("никнейм",)),
+    (("тюрьм", "кпз", "сизо"), ("тюрьм", "кпз", "фсин")),
+    (("маск",), ("маск",)),
+    (("дом", "квартир"), ("квартир", "жилищ")),
+    (("войн",), ("войн", "захват")),
+)
+SHORT_SLANG = {"дм", "dm", "рк", "rk", "пг", "pg", "мг", "mg", "дб", "db", "тк", "tk", "ск", "sk", "зз", "тс"}
+
+
+def light_stem(w):
+    """Основа слова: убираем окончание, оставляем не больше 6 букв (ищем по началу слова)."""
+    if len(w) <= 3 or not re.match("[а-яё]", w): return w
+    if w.endswith(("ся", "сь")) and len(w) > 5: w = w[:-2]
+    for e in ENDINGS:
+        if w.endswith(e) and len(w) - len(e) >= 3:
+            w = w[:-len(e)]; break
+    return w[:6]
+
+
+def concepts(question):
+    """Смысловые части вопроса: для каждого значимого слова набор вариантов, которыми оно может быть записано в правиле."""
+    raw = re.findall(r"[a-zа-яё0-9]+", question.lower().replace("ё", "е"))
+    words = [w for w in raw if w in SHORT_SLANG or (len(w) >= 3 and w not in STOP_WORDS)]
+    strong = [w for w in words if w not in SEARCH_WEAK]
+    out = []
+    for w in (strong or words):
+        terms = set()
+        if w not in SHORT_SLANG: terms.add(light_stem(w))
+        for keys, extra in SYNONYMS:
+            if any(w == k or (len(k) >= 3 and w.startswith(k)) for k in keys):
+                terms.update(extra)
+        if not terms: terms.add(w)
+        terms = frozenset(terms)
+        if terms not in out: out.append(terms)
+    return out[:12]
+
+
+def word_set(text):
+    return set(re.findall(r"[a-zа-я0-9]+", clean_text(text).lower().replace("ё", "е")))
+
+
+def has_concept(terms, words):
+    """Длинные варианты ищем по началу слова, короткие (dm, рк, чит) только целиком."""
+    for t in terms:
+        if t in words: return True
+        if len(t) >= 4 and any(w.startswith(t) for w in words): return True
+    return False
+
+
+def fts_match(terms):
+    return " OR ".join(f'"{t}"*' if len(t) >= 4 else f'"{t}"' for t in sorted(terms))
+
+
+RELATED = {"RP-ситуации": ("Крайм", "Общие правила"), "Крайм": ("RP-ситуации", "Семьи и союзы"), "Семьи и союзы": ("Крайм",),
+           "Суд": ("Законодательство", "Госструктуры"), "Адвокатура": ("Законодательство", "Госструктуры"),
+           "Прокуратура": ("Законодательство", "Госструктуры", "Следственный комитет"),
+           "Следственный комитет": ("Законодательство", "Госструктуры", "Прокуратура")}
+STATE_ROLES = {"Полиция", "ГИБДД", "Росгвардия", "ФСБ", "ФСИН", "Армия", "Правительство", "Больница", "СМИ", "ЦОДД"}
+
+
+def role_bonus(cat, role):
+    if cat == role: return 1.0
+    if cat in RELATED.get(role, ()) or (role in STATE_ROLES and cat in ("Госструктуры", "Законодательство")): return 0.5
+    return 0.3 if cat == "Общие правила" else 0.0
+
+
+def search_blocks(con, question, category, n):
+    """Лучшие блоки правил: [(category,title,content,source)], плюс веса понятий вопроса."""
+    cs = concepts(question)
+    if not cs: return [], cs, []
+    total = con.execute("SELECT count(*) FROM rules").fetchone()[0]
+    if not total: return [], cs, []
+    rows, weights = {}, []
+    use_fts = FTS_OK
+    if use_fts:
+        try:
+            for terms in cs:
+                match = fts_match(terms)
+                df = con.execute("SELECT count(*) FROM rules_fts WHERE rules_fts MATCH ?", (match,)).fetchone()[0]
+                weights.append(math.log((total + 1) / (df + 1)) + 0.5)
+                for r in con.execute("SELECT r.id,r.category,r.title,r.content,r.source FROM rules_fts JOIN rules r ON r.id=rules_fts.rowid "
+                                     "WHERE rules_fts MATCH ? ORDER BY bm25(rules_fts,4.0,1.0) LIMIT ?", (match, max(40, n * 5))):
+                    rows[r[0]] = r[1:]
+        except sqlite3.Error:
+            use_fts, rows, weights = False, {}, []
+    if not use_fts:
+        rows = {r[0]: r[1:] for r in con.execute("SELECT id,category,title,content,source FROM rules")}
+        sets = [word_set(f"{r[1]} {r[2]}") for r in rows.values()]
+        weights = [math.log((total + 1) / (sum(has_concept(c, s) for s in sets) + 1)) + 0.5 for c in cs]
+    mean = sum(weights) / len(weights)
+    scored = []
+    for rid, (cat, title, content, source) in rows.items():
+        body, head = word_set(content), word_set(title)
+        cover = sum(w for c, w in zip(cs, weights) if has_concept(c, body))
+        in_title = sum(w for c, w in zip(cs, weights) if has_concept(c, head))
+        if not cover and not in_title: continue
+        # правило важнее, если слова вопроса встретились в одном пункте, а не разбросаны по блоку
+        best = 0
+        for _, item in split_items(content):
+            ws = word_set(item)
+            best = max(best, sum(w for c, w in zip(cs, weights) if has_concept(c, ws)))
+        score = cover + 1.5 * best + 0.6 * in_title + mean * role_bonus(cat, category)
+        scored.append((-score, rid, (cat, title, content, source)))
+    scored.sort()
+    return [r for _, _, r in scored[:n]], cs, weights
+
+
 def instant_results(question, category, topk=8, limit=3):
     """Самые подходящие пункты правил без ИИ: [{ref,text,penalty,cat,title,source}]."""
-    q = {stem(w) for w in tokens(question)}
-    if not q: return []
     with db() as con:
-        rows = fts_candidates(con, question, category, topk)
-        if not rows:
-            rows = fallback_candidates(con, question, category)[:topk]
-    cands = []
-    for cat, title, content, source in rows:
-        tt = {stem(w) for w in tokens(title)}
-        for ref, text, pen in rule_items(content):
-            cands.append((cat, title, source or "", ref, text, pen, {stem(w) for w in tokens(text)}, tt))
-    if not cands: return []
-    import math
-    weight = {w: 1 + math.log((len(cands) + 1) / (1 + sum(1 for c in cands if w in c[6]))) for w in q}
-    need = 0.9 if len(q) <= 2 else 2.2
+        rows, cs, weights = search_blocks(con, question, category, max(topk, 25))
+    if not cs: return []
+    mean = sum(weights) / len(weights) if weights else 1
     scored = []
-    for cat, title, source, ref, text, pen, st, tt in cands:
-        sc = sum(weight[w] for w in q & st) + 0.5 * sum(weight[w] for w in q & tt)
-        if sc >= need:
-            scored.append((sc + (0.4 if pen else 0) + (0.3 if cat == category else 0),
-                           {"ref": ref, "text": text, "penalty": pen, "cat": cat, "title": title, "source": source}))
-    scored.sort(key=lambda x: -x[0])
+    for pos, (cat, title, content, source) in enumerate(rows):
+        head = word_set(title)
+        for ref, text, pen in rule_items(content):
+            words = word_set(f"{text} {pen}")
+            hits = [w for c, w in zip(cs, weights) if has_concept(c, words)]
+            if not hits or (len(cs) > 2 and len(hits) < 2 and hits[0] < mean * 1.15): continue
+            score = sum(hits) + 0.3 * sum(w for c, w in zip(cs, weights) if has_concept(c, head))
+            score += mean * (0.5 * role_bonus(cat, category) + (0.25 if pen else 0))
+            # определение термина («Запрещено ...», «X (Далее - DM)») важнее случайного упоминания
+            intro = word_set(text[:90])
+            score += 0.5 * sum(w for c, w in zip(cs, weights) if has_concept(c, intro))
+            score -= min(len(text), 900) / 900 * 0.4 * mean + pos * 0.01
+            scored.append((-score, len(scored), {"ref": ref, "text": text, "penalty": pen, "cat": cat, "title": title, "source": source or ""}))
+    scored.sort()
     out, seen = [], set()
-    for _, it in scored:
-        key = (it["cat"], it["ref"], it["text"][:60])
+    for _, _, it in scored:
+        key = it["text"][:80]
         if key in seen: continue
         seen.add(key); out.append(it)
         if len(out) >= limit: break
@@ -1086,9 +1259,10 @@ class FetchWorker(QThread):
                     self.progress.emit("Читаю раздел: " + url[-50:])
                     page = self.get(url); u = urlparse(url)
                     slugs = list(dict.fromkeys(re.findall(r"/threads/([a-z0-9\-_]+\.\d+)/", page)))
-                    urls = [f"{u.scheme}://{u.netloc}/threads/{x}/" for x in slugs[:self.MAX_THREADS_PER_SECTION]]
-                    if not urls:
-                        res.append((cat, url, "", "", "В разделе нет тем или сайт не отдал страницу")); continue
+                    urls = [f"{u.scheme}://{u.netloc}/threads/{x}/" for x in pick_threads(url, slugs)[:self.MAX_THREADS_PER_SECTION]]
+                    if not slugs:
+                        res.append((cat, url, "", "", "В разделе нет тем или сайт не отдал страницу"))
+                    if not urls: continue
                 for u2 in urls:
                     if self._cancel: break
                     self.progress.emit("Загрузка: " + u2[-55:])
@@ -2752,8 +2926,8 @@ class MainWindow(QMainWindow):
 
     def fetch_preset(self):
         if not ask(self, "Правила RMRP «Патрики»",
-                   "Программа зайдёт на форум RMRP и прочитает правила проекта, госструктур, крайма, законодательство "
-                   "и разделы полиции, ГИБДД, ФСБ, прокуратуры, адвокатуры и криминальных организаций сервера «Патрики».\n\n"
+                   "Программа зайдёт на форум RMRP и прочитает все правила проекта, законодательство, "
+                   "уставы организаций и правила криминальных структур сервера «Патрики».\n\n"
                    "Это займёт несколько минут. Продолжить?", "Загрузить", "Отмена"): return
         self.start_fetch(list(RMRP_PRESET))
 
@@ -2779,7 +2953,14 @@ class MainWindow(QMainWindow):
                 new = "\n".join(blocks)
                 if not old: new_topics.append(title[:60])
                 elif hashlib.md5(old.encode()).digest() != hashlib.md5(new.encode()).digest(): changed.append(title[:60])
-        if pages: self.config["last_sync"] = datetime.now().isoformat(timespec="seconds"); save_config(self.config)
+        if pages:
+            with db() as con:
+                old_junk = [u for (u,) in con.execute("SELECT DISTINCT source FROM rules WHERE source LIKE ?", (FORUM + "/threads/%",))
+                            if is_junk_thread(u) and u not in PRESET_URLS]
+                con.executemany("DELETE FROM rules WHERE source=?", [(u,) for u in old_junk])
+            self.config["last_sync"] = datetime.now().isoformat(timespec="seconds")
+            if len(results) > len(RMRP_PRESET) // 2: self.config["preset_ver"] = PRESET_VER
+            save_config(self.config)
         self.refresh_rules()
         msg = f"Прочитано страниц: {pages}\nДобавлено блоков правил: {added}"
         if changed: msg += f"\n\nИзменились ({len(changed)}):\n" + "\n".join("• " + c for c in changed[:10])
@@ -2855,7 +3036,10 @@ class MainWindow(QMainWindow):
         if not hasattr(self, "banner"): return
         if not self.messages and self.setup_steps():
             self.banner.hide(); return  # на пустом экране уже есть список шагов
-        if not self.api_key:
+        if self.config.get("last_sync") and int(self.config.get("preset_ver", 0)) < PRESET_VER and not (self.fetcher and self.fetcher.isRunning()):
+            self.banner_label.setText("Появились новые разделы правил: ограбления, семьи, лидеры и другие.")
+            self.banner_btn.setText("Обновить базу"); self.banner_action = self.fetch_preset; self.banner.show()
+        elif not self.api_key:
             self.banner_label.setText("Не указан API-ключ. Без него ответы недоступны.")
             self.banner_btn.setText("Открыть настройки"); self.banner_action = self.open_settings; self.banner.show()
         else:
