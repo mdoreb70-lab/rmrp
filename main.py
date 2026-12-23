@@ -22,7 +22,7 @@ def resource_path(name):
     return base / name
 
 
-APP_VERSION = "2.7.0"
+APP_VERSION = "2.8.0"
 APP_DIR = Path(os.getenv("APPDATA", str(Path.home()))) / "RMPAssistant"
 APP_DIR.mkdir(parents=True, exist_ok=True)
 MODELS_DIR = APP_DIR / "models"
@@ -158,7 +158,7 @@ def default_config():
     return {"api_key": "", "base_url": "https://api.openai.com/v1", "model": "gpt-4o-mini",
             "always_on_top": True, "voice_reply": False, "max_context_chars": 24000,
             "search_top_k": 8, "history_messages": 4, "theme": "dark", "mini_opacity": 92,
-            "global_hotkey": True, "auto_update_days": 7, "cfg_ver": 3, "voice_model": "small", "check_updates": True, "update_checked": 0, "update_info": None, "update_pending": "", "last_sync": "", "update_snooze": "", "instant_answer": True, "models": [], "save_history": True,
+            "global_hotkey": True, "auto_update_days": 7, "cfg_ver": 3, "voice_model": "small", "check_updates": True, "update_checked": 0, "update_info": None, "update_pending": "", "last_sync": "", "update_snooze": "", "instant_answer": True, "models": [], "save_history": True, "text_size": "normal",
             "consent_host": "", "answer_mode": DEFAULT_MODE, "quick_questions": list(DEFAULT_QUICK)}
 
 
@@ -359,6 +359,26 @@ def delete_chats(chat_id=None):
     with db() as con:
         if chat_id is None: con.execute("DELETE FROM chats")
         else: con.execute("DELETE FROM chats WHERE id=?", (chat_id,))
+
+
+TEXT_SIZES = (("small", "Мелкий", 0.9), ("normal", "Обычный", 1.0), ("large", "Крупный", 1.15), ("xl", "Очень крупный", 1.3))
+
+
+def text_scale(cfg):
+    return next((f for k, _, f in TEXT_SIZES if k == cfg.get("text_size")), 1.0)
+
+
+def scale_fonts(css, factor):
+    """Умножает все размеры шрифта в стилях на выбранный масштаб."""
+    return re.sub(r"font-size:(\d+(?:\.\d+)?)pt", lambda m: f"font-size:{float(m.group(1)) * factor:.1f}pt", css)
+
+
+def has_rules():
+    try:
+        with db() as con:
+            return con.execute("SELECT 1 FROM rules LIMIT 1").fetchone() is not None
+    except sqlite3.Error:
+        return False
 
 
 STOP_WORDS = {"что", "как", "это", "для", "мне", "надо", "нужно", "делать", "если", "или", "при", "его", "она",
@@ -1332,7 +1352,7 @@ class SettingsDialog(QDialog):
         self.main = parent
         cfg = parent.config
         root = QHBoxLayout(self); root.setContentsMargins(0, 0, 0, 0); root.setSpacing(0)
-        side = QFrame(); side.setObjectName("setside"); side.setFixedWidth(210)
+        side = QFrame(); side.setObjectName("setside"); side.setFixedWidth(int(210 * max(1.0, text_scale(cfg))))
         sl = QVBoxLayout(side); sl.setContentsMargins(12, 20, 12, 14); sl.setSpacing(10)
         head = QLabel("Настройки"); head.setObjectName("h2"); head.setContentsMargins(10, 0, 0, 0); sl.addWidget(head)
         self.nav = QListWidget(); self.nav.setObjectName("setnav"); sl.addWidget(self.nav, 1)
@@ -1388,6 +1408,10 @@ class SettingsDialog(QDialog):
         self.theme = QComboBox(); self.theme.addItem("Тёмная", "dark"); self.theme.addItem("Светлая", "light")
         self.theme.setCurrentIndex(0 if cfg.get("theme") == "dark" else 1)
         self.row(page, "Тема", self.theme)
+        self.text_size = QComboBox()
+        for k, name, _ in TEXT_SIZES: self.text_size.addItem(name, k)
+        self.text_size.setCurrentIndex(max(0, self.text_size.findData(cfg.get("text_size", "normal"))))
+        self.row(page, "Размер текста", self.text_size)
         self.opacity = QSlider(Qt.Horizontal); self.opacity.setRange(40, 100); self.opacity.setValue(int(cfg.get("mini_opacity", 92)))
         self.row(page, "Прозрачность мини-режима", self.opacity)
         self.top = self.check(page, "Поверх всех окон", cfg.get("always_on_top", True))
@@ -1442,6 +1466,8 @@ class SettingsDialog(QDialog):
 
     def sync_provider(self):
         url = self.url.text().strip().rstrip("/")
+        if url and url == str(self.main.config.get("base_url", "")).rstrip("/") and hasattr(self, "key") and not self.key.text():
+            self.key.setText(self.main.api_key)
         i = self.provider.findData(url) if url else -1
         self.provider.setCurrentIndex(i if i >= 0 else self.provider.count() - 1)
         self.provider_hint.setText(f"Ключ берётся на {PROVIDERS[i][2]}" if 0 <= i < len(PROVIDERS)
@@ -1487,7 +1513,7 @@ class SettingsDialog(QDialog):
                 "search_top_k": self.topk.value(), "history_messages": self.hist.value(),
                 "auto_update_days": self.days.value(), "answer_mode": self.mode.currentData(),
                 "voice_model": self.vmodel.currentData(), "check_updates": self.updates.isChecked(),
-                "instant_answer": self.instant.isChecked(), "save_history": self.history.isChecked(), "theme": self.theme.currentData(),
+                "instant_answer": self.instant.isChecked(), "save_history": self.history.isChecked(), "text_size": self.text_size.currentData(), "theme": self.theme.currentData(),
                 "mini_opacity": self.opacity.value()}
 
 
@@ -1550,7 +1576,7 @@ class ChatView(QScrollArea):
     def label(self, text=""):
         lab = QLabel(text); lab.setTextFormat(Qt.RichText); lab.setWordWrap(True)
         lab.setTextInteractionFlags(Qt.TextSelectableByMouse | Qt.TextSelectableByKeyboard)
-        lab.setStyleSheet("font-size:10.5pt;"); return lab
+        lab.setStyleSheet(f"font-size:{10.5 * getattr(self, 'font_scale', 1.0):.1f}pt;"); return lab
 
     def show_empty(self, widget):
         self.clear(); self.lay.addWidget(widget, 1)
@@ -1648,15 +1674,17 @@ class RuleDelegate(QStyledItemDelegate):
         super().__init__(win.rule_list); self.win = win
 
     def sizeHint(self, opt, idx):
-        return QSize(opt.rect.width(), 100 if idx.data(Qt.UserRole + 1) else 54)
+        return QSize(opt.rect.width(), int((100 if idx.data(Qt.UserRole + 1) else 54) * self.win.font_scale))
 
     def paint(self, p, opt, idx):
         data = idx.data(Qt.UserRole + 1)
         if not data:
             return super().paint(p, opt, idx)
         t = self.win.theme; cat, title, content, source = data
-        r = opt.rect
         p.save(); p.setRenderHint(QPainter.Antialiasing)
+        k = self.win.font_scale
+        p.translate(opt.rect.topLeft()); p.scale(k, k)
+        r = QRect(0, 0, int(opt.rect.width() / k), int(opt.rect.height() / k))
         if opt.state & QStyle.State_Selected:
             p.setPen(Qt.NoPen); p.setBrush(QColor(t["accent_dim"])); p.drawRoundedRect(r.adjusted(0, 2, 0, -2), 8, 8)
         elif opt.state & QStyle.State_MouseOver:
@@ -1689,15 +1717,17 @@ class FineDelegate(QStyledItemDelegate):
         super().__init__(win.fine_list); self.win = win
 
     def sizeHint(self, opt, idx):
-        return QSize(opt.rect.width(), 108 if idx.data(Qt.UserRole + 1) else 54)
+        return QSize(opt.rect.width(), int((108 if idx.data(Qt.UserRole + 1) else 54) * self.win.font_scale))
 
     def paint(self, p, opt, idx):
         data = idx.data(Qt.UserRole + 1)
         if not data:
             return super().paint(p, opt, idx)
         t = self.win.theme; cat, ref, viol, pen, source, title = data
-        r = opt.rect
         p.save(); p.setRenderHint(QPainter.Antialiasing)
+        k = self.win.font_scale
+        p.translate(opt.rect.topLeft()); p.scale(k, k)
+        r = QRect(0, 0, int(opt.rect.width() / k), int(opt.rect.height() / k))
         if opt.state & QStyle.State_Selected:
             p.setPen(Qt.NoPen); p.setBrush(QColor(t["accent_dim"])); p.drawRoundedRect(r.adjusted(0, 2, 0, -2), 8, 8)
         elif opt.state & QStyle.State_MouseOver:
@@ -2046,10 +2076,13 @@ class MainWindow(QMainWindow):
         name = self.config.get("theme") if self.config.get("theme") in THEMES else "dark"
         self.theme = THEMES[name]
         assets = make_assets(name, self.theme)
-        self.setStyleSheet(QSS.safe_substitute(dict(self.theme, **assets)))
+        self.font_scale = text_scale(self.config)
+        self.setStyleSheet(scale_fonts(QSS.safe_substitute(dict(self.theme, **assets)), self.font_scale))
+        self.chat.font_scale = self.font_scale
+        self.side.setFixedWidth(int(210 * max(1.0, self.font_scale)))
         self.refresh_icons(); self.refresh_status(); self.render_chat()
         for lw in ("rule_list", "fine_list"):
-            if hasattr(self, lw): getattr(self, lw).viewport().update()
+            if hasattr(self, lw): getattr(self, lw).doItemsLayout(); getattr(self, lw).viewport().update()
 
     def apply_window_flags(self):
         flags = self.windowFlags()
@@ -2124,6 +2157,18 @@ class MainWindow(QMainWindow):
         h = QLabel("Опиши ситуацию"); h.setObjectName("hero"); v.addWidget(h)
         s = QLabel("Найду нужные пункты правил и подскажу, как действовать за выбранную роль.")
         s.setObjectName("muted"); s.setWordWrap(True); v.addWidget(s); v.addSpacing(30)
+        steps = self.setup_steps()
+        if steps:
+            cap = QLabel("Осталось настроить"); cap.setObjectName("h2"); v.addWidget(cap)
+            for done, title, button, action in steps:
+                row = QHBoxLayout(); row.setSpacing(10)
+                mark = QLabel("✓" if done else "○"); mark.setObjectName("muted"); mark.setFixedWidth(18); row.addWidget(mark)
+                text = QLabel(title); text.setWordWrap(True); row.addWidget(text, 1)
+                if not done:
+                    b = QPushButton(button); b.setObjectName("ghost"); b.setCursor(Qt.PointingHandCursor)
+                    b.clicked.connect(lambda _=False, f=action: f()); row.addWidget(b)
+                v.addLayout(row)
+            v.addSpacing(26)
         cap = QLabel("Частые вопросы"); cap.setObjectName("h2"); v.addWidget(cap)
         for q in self.config.get("quick_questions", [])[:6]:
             b = QPushButton(q); b.setObjectName("row"); b.setCursor(Qt.PointingHandCursor)
@@ -2134,6 +2179,13 @@ class MainWindow(QMainWindow):
             v.addWidget(b)
         v.addStretch(1)
         return w
+
+    def setup_steps(self):
+        """Два шага первого запуска; пустой список, когда всё готово."""
+        rules, key = has_rules(), bool(self.api_key)
+        if rules and key: return []
+        return [(rules, "Загрузить правила с форума", "Загрузить", self.fetch_preset),
+                (key, "Подключить нейросеть: выбрать сервис и вставить ключ", "Настроить", self.open_settings)]
 
     def add_quick(self):
         q = self.question.text().strip()
@@ -2149,6 +2201,7 @@ class MainWindow(QMainWindow):
         if not hasattr(self, "chat"): return
         if not self.messages: self.chat.show_empty(self.build_empty())
         else: self.chat.rebuild(self.messages, self.busy, self.theme)
+        self.refresh_banner()
 
     def flush_stream(self):
         if self.messages and self.messages[-1]["role"] == "assistant":
@@ -2299,7 +2352,9 @@ class MainWindow(QMainWindow):
         if cid is None: return
         if cid != self.chat_id:
             self.abort_answer(); self.remember_chat()
-            msgs = load_chat_record(cid)
+            try: msgs = load_chat_record(cid)
+            except sqlite3.Error as e:
+                self.flash(f"Не удалось открыть диалог: {e}"); return
             if not msgs:
                 self.flash("Диалог не открылся: запись повреждена"); return
             self.messages = msgs; self.chat_id = cid
@@ -2311,12 +2366,16 @@ class MainWindow(QMainWindow):
         if not ask(self, "Удаление диалога", "Удалить выбранный диалог?", "Удалить", "Отмена"): return
         if cid == self.chat_id:
             self.abort_answer(); self.messages = []; self.chat_id = None; self.render_chat()
-        delete_chats(cid); self.refresh_history()
+        try: delete_chats(cid)
+        except sqlite3.Error as e: self.flash(f"Не удалось удалить: {e}")
+        self.refresh_history()
 
     def clear_history(self):
         if not ask(self, "Очистить историю", "Удалить все сохранённые диалоги?", "Удалить", "Отмена"): return
         self.abort_answer(); self.messages = []; self.chat_id = None; self.render_chat()
-        delete_chats(); self.refresh_history()
+        try: delete_chats()
+        except sqlite3.Error as e: self.flash(f"Не удалось очистить: {e}")
+        self.refresh_history()
 
     def build_info_page(self):
         page = QWidget(); layout = QVBoxLayout(page); layout.setContentsMargins(0, 0, 0, 0); layout.setSpacing(0)
@@ -2345,6 +2404,7 @@ class MainWindow(QMainWindow):
         self.pages.setCurrentIndex(index)
         for i, b in enumerate(self.nav_btns): b.setChecked(i == index)
         self.refresh_icons()
+        if index == 0 and not self.messages: self.render_chat()
         if index == 1: self.refresh_rules()
         if index == 2: self.refresh_fines()
         if index == 3: self.refresh_history()
@@ -2466,11 +2526,13 @@ class MainWindow(QMainWindow):
         if not self.busy: return
         w, self.worker = self.worker, None
         if w:
-            w.cancel()
-            if not w.wait(1500): self.old_workers.append(w)
+            w.cancel(); w.wait(1500)
+            # ссылку держим даже на завершённый поток: пока его сигналы в очереди, sender() должен их опознать
+            self.old_workers = [x for x in self.old_workers[:-5] if x.isRunning()] + self.old_workers[-5:] + [w]
         self.set_busy(False)
 
     def stale_signal(self):
+        if not self.busy: return True
         sender = self.sender()
         return sender is not None and sender is not self.worker
 
@@ -2791,6 +2853,8 @@ class MainWindow(QMainWindow):
 
     def refresh_banner(self):
         if not hasattr(self, "banner"): return
+        if not self.messages and self.setup_steps():
+            self.banner.hide(); return  # на пустом экране уже есть список шагов
         if not self.api_key:
             self.banner_label.setText("Не указан API-ключ. Без него ответы недоступны.")
             self.banner_btn.setText("Открыть настройки"); self.banner_action = self.open_settings; self.banner.show()
@@ -2832,7 +2896,7 @@ class MainWindow(QMainWindow):
             pass
 
     def wipe_data(self):
-        if self.worker and self.worker.isRunning(): self.worker.cancel(); self.worker.wait(1500)
+        self.abort_answer(); self.messages = []; self.chat_id = None
         delete_api_key()
         for p in (DB_PATH, CONFIG_PATH, Path(str(DB_PATH) + "-journal")):
             try: p.unlink()
