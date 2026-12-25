@@ -7,14 +7,14 @@ from pathlib import Path
 from string import Template
 from urllib.parse import urlparse, urljoin
 from PySide6.QtCore import Qt, QThread, Signal, QTimer, QLockFile, QByteArray, QAbstractNativeEventFilter, QSize, QEvent, QRect, QUrl
-from PySide6.QtGui import QDesktopServices, QKeySequence, QShortcut, QAction, QIcon, QPixmap, QPainter, QGuiApplication, QColor, QFont, QFontMetrics, QPen
+from PySide6.QtGui import QPainterPath, QLinearGradient, QDesktopServices, QKeySequence, QShortcut, QAction, QIcon, QPixmap, QPainter, QGuiApplication, QColor, QFont, QFontMetrics, QPen
 from PySide6.QtSvg import QSvgRenderer
 from PySide6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout, QLabel,
     QPushButton, QLineEdit, QComboBox, QFrame, QStackedWidget,
     QDialog, QFormLayout, QTextEdit, QMessageBox, QSizePolicy, QStyledItemDelegate, QStyle, QScrollArea,
     QSystemTrayIcon, QMenu, QListWidget, QListWidgetItem, QCheckBox,
-    QInputDialog, QFileDialog, QProgressBar, QSpinBox, QSlider
+    QInputDialog, QFileDialog, QProgressBar, QSpinBox, QSlider, QGridLayout
 )
 
 
@@ -23,7 +23,7 @@ def resource_path(name):
     return base / name
 
 
-APP_VERSION = "2.9.0"
+APP_VERSION = "3.0.0"
 APP_DIR = Path(os.getenv("APPDATA", str(Path.home()))) / "RMPAssistant"
 APP_DIR.mkdir(parents=True, exist_ok=True)
 MODELS_DIR = APP_DIR / "models"
@@ -203,14 +203,18 @@ DEFAULT_QUICK = [
     "Человек в маске стоит в общественном месте. Что мне делать?",
     "Какие права есть у задержанного?",
     "Как действовать, если заметил нарушение правил?",
+    "Меня убили в зелёной зоне без причины. Что делать?",
+    "Как правильно провести ограбление квартиры?",
+    "Остановил ДПС за превышение скорости. Как себя вести?",
 ]
+OLD_QUICK = DEFAULT_QUICK[:3]      # старый набор из трёх вопросов заменяем на новый, если его не меняли
 
 
 def default_config():
     return {"api_key": "", "base_url": "https://api.openai.com/v1", "model": "gpt-4o-mini",
             "always_on_top": True, "voice_reply": False, "max_context_chars": 24000,
             "search_top_k": 8, "history_messages": 4, "theme": "dark", "mini_opacity": 92,
-            "global_hotkey": True, "auto_update_days": 7, "cfg_ver": 3, "voice_model": "small", "check_updates": True, "update_checked": 0, "update_info": None, "update_pending": "", "last_sync": "", "update_snooze": "", "instant_answer": True, "models": [], "save_history": True, "text_size": "normal", "preset_ver": 0,
+            "global_hotkey": True, "auto_update_days": 7, "cfg_ver": 3, "voice_model": "small", "check_updates": True, "update_checked": 0, "update_info": None, "update_pending": "", "last_sync": "", "update_snooze": "", "instant_answer": True, "models": [], "save_history": True, "text_size": "normal", "accent": "blue", "quick_ver": 0, "preset_ver": 0,
             "consent_host": "", "answer_mode": DEFAULT_MODE, "quick_questions": list(DEFAULT_QUICK)}
 
 
@@ -296,6 +300,10 @@ def load_config():
         if (cfg.get("search_top_k"), cfg.get("max_context_chars"), cfg.get("history_messages")) == (20, 60000, 6):
             cfg.update(search_top_k=8, max_context_chars=24000, history_messages=4)
         cfg["cfg_ver"] = 3
+    if int(cfg.get("quick_ver", 0)) < 1:                  # три старых вопроса заменяются на шесть новых
+        if cfg.get("quick_questions") == OLD_QUICK:
+            cfg["quick_questions"] = list(DEFAULT_QUICK)
+        cfg["quick_ver"] = 1
     return cfg
 
 
@@ -972,6 +980,12 @@ ICONS = {
     "star": '<polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2"/>',
     "list": '<line x1="8" y1="6" x2="21" y2="6"/><line x1="8" y1="12" x2="21" y2="12"/><line x1="8" y1="18" x2="21" y2="18"/><line x1="3" y1="6" x2="3.01" y2="6"/><line x1="3" y1="12" x2="3.01" y2="12"/><line x1="3" y1="18" x2="3.01" y2="18"/>',
     "clock": '<circle cx="12" cy="12" r="9"/><polyline points="12 7 12 12 15.5 14"/>',
+    "shield": '<path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/>',
+    "alert": '<path d="M10.3 3.9 1.8 18a2 2 0 0 0 1.7 3h17a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0z"/><line x1="12" y1="9" x2="12" y2="13"/><line x1="12" y1="17" x2="12.01" y2="17"/>',
+    "car": '<path d="M5 17H3v-5l2-5h14l2 5v5h-2"/><path d="M3 12h18"/><circle cx="7.5" cy="17" r="2"/><circle cx="16.5" cy="17" r="2"/>',
+    "users": '<path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M23 21v-2a4 4 0 0 0-3-3.9"/><path d="M16 3.1a4 4 0 0 1 0 7.8"/>',
+    "mask": '<path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/>',
+    "target": '<circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="4"/><line x1="12" y1="1" x2="12" y2="5"/><line x1="12" y1="19" x2="12" y2="23"/>',
     "search": '<circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/>',
 }
 
@@ -985,6 +999,117 @@ def svg_icon(name, color, size=64):
     return QIcon(pm)
 
 
+
+
+ACCENTS = {   # ключ: (название, тёмная тема, светлая тема): accent, accent_h, accent_dim, onaccent
+    "blue": ("Синий", ("#5b9cff", "#7ab0ff", "#1a2b47", "#06101f"), ("#2f6fe4", "#4a83ec", "#dbe7fc", "#ffffff")),
+    "emerald": ("Изумруд", ("#3ecf8e", "#64dba6", "#143329", "#04150e"), ("#0f8a57", "#14a369", "#d5f2e4", "#ffffff")),
+    "violet": ("Фиолетовый", ("#a78bfa", "#bea8fc", "#2a2347", "#140c2b"), ("#6d4bd8", "#825fe8", "#e8e0fc", "#ffffff")),
+    "amber": ("Янтарный", ("#f0b33f", "#f7c566", "#3a2d14", "#1d1402"), ("#9a6200", "#b57400", "#f8e9c8", "#ffffff")),
+}
+
+
+def theme_colors(name, accent):
+    t = dict(THEMES[name])
+    colors = ACCENTS.get(accent, ACCENTS["blue"])[1 if name == "dark" else 2]
+    t.update(zip(("accent", "accent_h", "accent_dim", "onaccent"), colors))
+    return t
+
+
+SEVERITY_HIGH = re.compile(r"ban\b|permaban|перманент|блокировк|увольнени|лишени\w+ свободы|warn|варн", re.I)
+SEVERITY_MID = re.compile(r"demorgan|деморган|арест|штраф|mute|мут\b|jail|kick|кик\b|выговор", re.I)
+
+
+def penalty_color(penalty, t):
+    """Цвет наказания по тяжести: бан и варн красный, деморган и штраф янтарный, лёгкие меры синий."""
+    if SEVERITY_HIGH.search(penalty): return t["err"]
+    if SEVERITY_MID.search(penalty): return t["warn"]
+    return t["accent_h"]
+
+
+CARD_ICONS = (("mask", ("маск",)), ("alert", ("ограб", "похищ", "налет", "налёт", "наруш")), ("shield", ("задерж", "права", "арест", "полиц")),
+              ("car", ("машин", "дпс", "гибдд", "скорост", "дтп", "транспорт", "db")), ("users", ("семь", "союз", "лидер", "банд")),
+              ("target", ("dm", "дм", "убил", "стрел", "оруж", "зелен")))
+
+
+def card_icon(question):
+    q = question.lower()
+    return next((icon for icon, keys in CARD_ICONS if any(k in q for k in keys)), "chat")
+
+
+class HeroBanner(QWidget):
+    """Шапка главного экрана: ночные Патриаршие пруды и уличная табличка."""
+    def __init__(self, scale=1.0):
+        super().__init__(); self.k = scale; self.setFixedHeight(int(156 * scale))
+
+    def paintEvent(self, _):
+        p = QPainter(self); p.setRenderHint(QPainter.Antialiasing)
+        w, h = self.width(), self.height()
+        clip = QPainterPath(); clip.addRoundedRect(0, 0, w, h, 14, 14); p.setClipPath(clip)
+        water = int(h * 0.68)
+        sky = QLinearGradient(0, 0, 0, water); sky.setColorAt(0, QColor("#0b1228")); sky.setColorAt(1, QColor("#31477a"))
+        p.fillRect(0, 0, w, water, sky)
+        p.setPen(Qt.NoPen)
+        for i in range(40):     # звёзды
+            p.setBrush(QColor(255, 255, 255, 60 + (i * 37) % 140))
+            p.drawEllipse((i * 131) % max(w, 1), (i * 53) % max(int(h * 0.35), 1), 2, 2)
+        mx = w - int(86 * self.k)
+        p.setBrush(QColor(255, 236, 190, 40)); p.drawEllipse(mx - 9, 13, 44, 44)
+        p.setBrush(QColor("#ffe9b0")); p.drawEllipse(mx, 22, 26, 26)
+        x, i = 0, 0     # дома на том берегу
+        while x < w:
+            bw = 34 + (i * 29) % 46; bh = 22 + (i * 41) % 44
+            p.setBrush(QColor("#121a33")); p.drawRect(x, water - bh, bw, bh)
+            p.setBrush(QColor("#ffcf6e"))
+            for n in range((bw - 8) // 9):
+                for r in range((bh - 6) // 11):
+                    if (i * 7 + n * 5 + r * 3) % 6 == 0: p.drawRect(x + 5 + n * 9, water - bh + 5 + r * 11, 3, 4)
+            x += bw + 3; i += 1
+        pond = QLinearGradient(0, water, 0, h); pond.setColorAt(0, QColor("#1b2a52")); pond.setColorAt(1, QColor("#0a1024"))
+        p.fillRect(0, water, w, h - water, pond)
+        for n, lx in enumerate(range(int(w * 0.46), w - 20, max(int(92 * self.k), 1))):     # фонари и отражения
+            p.setPen(QPen(QColor("#05080f"), 2)); p.drawLine(lx, water - 30, lx, water)
+            p.setPen(Qt.NoPen)
+            p.setBrush(QColor(255, 200, 100, 45)); p.drawEllipse(lx - 11, water - 41, 22, 22)
+            p.setBrush(QColor("#ffd27a")); p.drawEllipse(lx - 4, water - 34, 8, 8)
+            for r in range(4):
+                rw = 16 - r * 3 + (n * 5 + r) % 5
+                p.setBrush(QColor(255, 204, 110, 120 - r * 26)); p.drawRoundedRect(lx - rw // 2, water + 7 + r * 9, rw, 2, 1, 1)
+        k = self.k      # эмалевая табличка, как на московских домах
+        plate = QRect(int(20 * k), int(22 * k), int(214 * k), int(80 * k))
+        p.setPen(Qt.NoPen); p.setBrush(QColor(0, 0, 0, 90)); p.drawRoundedRect(plate.translated(3, 5), 10, 10)
+        p.setBrush(QColor("#f4f1e6")); p.drawRoundedRect(plate, 10, 10)
+        p.setBrush(QColor("#143a8c")); p.drawRoundedRect(plate.adjusted(4, 4, -4, -4), 7, 7)
+        p.setPen(QColor("#f4f1e6"))
+        f = QFont(self.font()); f.setPixelSize(max(int(12 * k), 9)); p.setFont(f)
+        p.drawText(plate.adjusted(0, int(11 * k), 0, 0), Qt.AlignHCenter | Qt.AlignTop, "сервер RMRP")
+        f.setPixelSize(int(34 * k)); f.setBold(True); p.setFont(f)
+        p.drawText(plate.adjusted(0, int(20 * k), 0, 0), Qt.AlignCenter, "Патрики")
+
+
+class QuestionCard(QPushButton):
+    """Карточка частого вопроса: значок и текст в несколько строк."""
+    def __init__(self, text, theme, scale=1.0):
+        super().__init__(); self.question, self.t, self.k = text, theme, scale
+        self.setCursor(Qt.PointingHandCursor); self.setAttribute(Qt.WA_Hover)
+        self.setAccessibleName(text); self.setObjectName("card")
+        self.setMinimumHeight(int(70 * scale)); self.setMaximumHeight(int(70 * scale))
+        self.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
+
+    def paintEvent(self, _):
+        p = QPainter(self); p.setRenderHint(QPainter.Antialiasing); t, k = self.t, self.k
+        active = self.underMouse() or self.hasFocus()
+        r = self.rect().adjusted(1, 1, -1, -1)
+        p.setPen(QPen(QColor(t["accent"] if active else t["line"]), 1))
+        p.setBrush(QColor(t["surface2"] if active else t["surface"])); p.drawRoundedRect(r, 12, 12)
+        box = QRect(int(12 * k), (self.height() - int(40 * k)) // 2, int(40 * k), int(40 * k))
+        p.setPen(Qt.NoPen); p.setBrush(QColor(t["accent_dim"])); p.drawRoundedRect(box, 10, 10)
+        side = int(22 * k)
+        p.drawPixmap(QRect(box.center().x() - side // 2 + 1, box.center().y() - side // 2 + 1, side, side),
+                     svg_icon(card_icon(self.question), t["accent_h"]).pixmap(64, 64))
+        f = QFont(self.font()); f.setPointSizeF(10 * k); p.setFont(f); p.setPen(QColor(t["text"]))
+        p.drawText(QRect(box.right() + int(12 * k), 6, self.width() - box.right() - int(22 * k), self.height() - 12),
+                   Qt.AlignVCenter | Qt.AlignLeft | Qt.TextWordWrap, self.question)
 
 
 def make_assets(name, t):
@@ -1582,6 +1707,10 @@ class SettingsDialog(QDialog):
         self.theme = QComboBox(); self.theme.addItem("Тёмная", "dark"); self.theme.addItem("Светлая", "light")
         self.theme.setCurrentIndex(0 if cfg.get("theme") == "dark" else 1)
         self.row(page, "Тема", self.theme)
+        self.accent = QComboBox()
+        for key, (title, _, _) in ACCENTS.items(): self.accent.addItem(title, key)
+        self.accent.setCurrentIndex(max(0, self.accent.findData(cfg.get("accent", "blue"))))
+        self.row(page, "Цвет оформления", self.accent)
         self.text_size = QComboBox()
         for k, name, _ in TEXT_SIZES: self.text_size.addItem(name, k)
         self.text_size.setCurrentIndex(max(0, self.text_size.findData(cfg.get("text_size", "normal"))))
@@ -1687,7 +1816,7 @@ class SettingsDialog(QDialog):
                 "search_top_k": self.topk.value(), "history_messages": self.hist.value(),
                 "auto_update_days": self.days.value(), "answer_mode": self.mode.currentData(),
                 "voice_model": self.vmodel.currentData(), "check_updates": self.updates.isChecked(),
-                "instant_answer": self.instant.isChecked(), "save_history": self.history.isChecked(), "text_size": self.text_size.currentData(), "theme": self.theme.currentData(),
+                "instant_answer": self.instant.isChecked(), "save_history": self.history.isChecked(), "text_size": self.text_size.currentData(), "accent": self.accent.currentData(), "theme": self.theme.currentData(),
                 "mini_opacity": self.opacity.value()}
 
 
@@ -1799,6 +1928,8 @@ class ChatView(QScrollArea):
         head.setObjectName("msghead"); head.setTextFormat(Qt.RichText); v.addWidget(head)
         for it in items:
             card = QFrame(); card.setObjectName("foundBox")
+            level = penalty_color(it.get("penalty") or "", t) if it.get("penalty") else t["line"]
+            card.setStyleSheet(f"QFrame#foundBox {{ border-left:4px solid {level}; }}")
             cl = QVBoxLayout(card); cl.setContentsMargins(14, 10, 14, 11); cl.setSpacing(5)
             ref = (f'<b>п. {html.escape(it["ref"])}</b>&nbsp;&nbsp;' if it.get("ref") else "")
             cl.addWidget(self.label(f'{ref}<span style="color:{t["muted"]}">{html.escape(it["cat"])}</span>'))
@@ -1806,7 +1937,7 @@ class ChatView(QScrollArea):
             text = text if len(text) <= 260 else text[:257].rstrip() + "…"
             cl.addWidget(self.label(html.escape(text)))
             if it.get("penalty"):
-                cl.addWidget(self.label(f'<b style="color:{t["warn"]}">Наказание: {html.escape(it["penalty"])}</b>'))
+                cl.addWidget(self.label(f'<b style="color:{level}">Наказание: {html.escape(it["penalty"])}</b>'))
             src = it.get("source") or ""
             if src.startswith("https://"):
                 lk = QLabel(f'<a href="{html.escape(src, quote=True)}" style="color:{t["accent_h"]}">Открыть источник</a>')
@@ -1926,9 +2057,11 @@ class FineDelegate(QStyledItemDelegate):
         f4 = QFont(opt.font); f4.setPointSizeF(9.5); f4.setBold(True); p.setFont(f4)
         label = QFontMetrics(f4).elidedText(pen, Qt.ElideRight, w - 20)
         chip = QRect(x, r.bottom() - 28, QFontMetrics(f4).horizontalAdvance(label) + 18, 22)
-        wc = QColor(t["warn"]); wc.setAlpha(46)
+        level = penalty_color(pen, t)
+        p.setPen(Qt.NoPen); p.setBrush(QColor(level)); p.drawRoundedRect(QRect(0, 10, 3, r.height() - 20), 1, 1)
+        wc = QColor(level); wc.setAlpha(46)
         p.setPen(Qt.NoPen); p.setBrush(wc); p.drawRoundedRect(chip, 8, 8)
-        p.setPen(QColor(t["warn"])); p.drawText(chip, Qt.AlignCenter, label)
+        p.setPen(QColor(level)); p.drawText(chip, Qt.AlignCenter, label)
         p.restore()
 
 
@@ -2248,7 +2381,7 @@ class MainWindow(QMainWindow):
 
     def apply_theme(self):
         name = self.config.get("theme") if self.config.get("theme") in THEMES else "dark"
-        self.theme = THEMES[name]
+        self.theme = theme_colors(name, self.config.get("accent", "blue"))
         assets = make_assets(name, self.theme)
         self.font_scale = text_scale(self.config)
         self.setStyleSheet(scale_fonts(QSS.safe_substitute(dict(self.theme, **assets)), self.font_scale))
@@ -2327,10 +2460,13 @@ class MainWindow(QMainWindow):
         self.pages.addWidget(page)
 
     def build_empty(self):
-        w = QWidget(); v = QVBoxLayout(w); v.setContentsMargins(0, 36, 0, 0); v.setSpacing(6)
+        w = QWidget(); v = QVBoxLayout(w); v.setContentsMargins(0, 14, 0, 8); v.setSpacing(6)
+        k = getattr(self, "font_scale", 1.0)
+        if not self.mini:
+            v.addWidget(HeroBanner(k)); v.addSpacing(14)
         h = QLabel("Опиши ситуацию"); h.setObjectName("hero"); v.addWidget(h)
         s = QLabel("Найду нужные пункты правил и подскажу, как действовать за выбранную роль.")
-        s.setObjectName("muted"); s.setWordWrap(True); v.addWidget(s); v.addSpacing(30)
+        s.setObjectName("muted"); s.setWordWrap(True); v.addWidget(s); v.addSpacing(18)
         steps = self.setup_steps()
         if steps:
             cap = QLabel("Осталось настроить"); cap.setObjectName("h2"); v.addWidget(cap)
@@ -2344,13 +2480,15 @@ class MainWindow(QMainWindow):
                 v.addLayout(row)
             v.addSpacing(26)
         cap = QLabel("Частые вопросы"); cap.setObjectName("h2"); v.addWidget(cap)
-        for q in self.config.get("quick_questions", [])[:6]:
-            b = QPushButton(q); b.setObjectName("row"); b.setCursor(Qt.PointingHandCursor)
-            b.setToolTip("Нажми, чтобы вставить в поле ввода. Правый клик — удалить.")
-            b.clicked.connect(lambda _=False, text=q: self.set_question(text))
-            b.setContextMenuPolicy(Qt.CustomContextMenu)
-            b.customContextMenuRequested.connect(lambda _pos, text=q: self.remove_quick(text))
-            v.addWidget(b)
+        grid = QGridLayout(); grid.setSpacing(10); v.addLayout(grid)
+        columns = 1 if self.mini else 2
+        for n, q in enumerate(self.config.get("quick_questions", [])[:6]):
+            card = QuestionCard(q, self.theme, k)
+            card.setToolTip("Нажми, чтобы вставить в поле ввода. Правый клик — удалить.")
+            card.clicked.connect(lambda _=False, text=q: self.set_question(text))
+            card.setContextMenuPolicy(Qt.CustomContextMenu)
+            card.customContextMenuRequested.connect(lambda _pos, text=q: self.remove_quick(text))
+            grid.addWidget(card, n // columns, n % columns)
         v.addStretch(1)
         return w
 
@@ -3055,6 +3193,7 @@ class MainWindow(QMainWindow):
         for w in (self.side, self.foot, self.role_label): w.setVisible(not self.mini)
         self.icon_refs = [r for r in self.icon_refs if r[0] is not self.mini_btn]
         self.ic(self.mini_btn, "maxi" if self.mini else "mini", "muted")
+        self.render_chat()
         self.mini_btn.setToolTip("Обычный режим" if self.mini else "Мини-режим")
         if self.mini:
             self.normal_geo = self.geometry()
