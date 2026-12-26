@@ -1,0 +1,149 @@
+import os, sys, math
+exec(open(os.path.join(os.path.dirname(os.path.abspath(__file__)), 'render.py')).read().split("which = sys.argv")[0])
+from mathutils import Vector
+
+def box(x, z, w, h, m, y=0.0, d=0.3, r=0.1, rot=0.0):
+    bpy.ops.mesh.primitive_cube_add(size=1, location=(x, y, z))
+    o = bpy.context.object; o.scale = (w, d, h); o.rotation_euler = (0, rot, 0)
+    bpy.ops.object.transform_apply(location=False, rotation=False, scale=True)
+    b = o.modifiers.new('v', 'BEVEL'); b.width = min(r, min(w, h, d) * .49); b.segments = 6
+    return add(o, m)
+
+def cyl(x, z, r, d, m, y=0.0, axis='y', bev=0.05):
+    bpy.ops.mesh.primitive_cylinder_add(vertices=64, radius=r, depth=d, location=(x, y, z))
+    o = bpy.context.object
+    if axis == 'y': o.rotation_euler = (math.pi / 2, 0, 0)
+    if axis == 'x': o.rotation_euler = (0, math.pi / 2, 0)
+    if bev:
+        b = o.modifiers.new('v', 'BEVEL'); b.width = bev; b.segments = 4; b.limit_method = 'ANGLE'
+    return add(o, m)
+
+def tube(pts, r, m, y=-0.1):
+    cu = bpy.data.curves.new('t', 'CURVE'); cu.dimensions = '3D'; cu.bevel_depth = r; cu.bevel_resolution = 6; cu.use_fill_caps = True
+    sp = cu.splines.new('POLY'); sp.points.add(len(pts) - 1)
+    for i, (x, z) in enumerate(pts): sp.points[i].co = (x, y, z, 1)
+    o = bpy.data.objects.new('t', cu); bpy.context.scene.collection.objects.link(o); o.data.materials.append(m)
+    for x, z in (pts[0], pts[-1]): sphere((x, y, z), r, m)
+    return o
+
+def arc(cx, cz, r, a0, a1, n=24):
+    return [(cx + r * math.cos(math.radians(a0 + (a1 - a0) * i / n)), cz + r * math.sin(math.radians(a0 + (a1 - a0) * i / n))) for i in range(n + 1)]
+
+def prism(pts, m, y=0.0, d=0.34, r=0.06):
+    n = len(pts)
+    v = [(x, y - d / 2, z) for x, z in pts] + [(x, y + d / 2, z) for x, z in pts]
+    f = [list(range(n)), list(range(2 * n - 1, n - 1, -1))] + [[i, i + n, (i + 1) % n + n, (i + 1) % n] for i in range(n)]
+    me = bpy.data.meshes.new('p'); me.from_pydata(v, [], f); me.update()
+    o = bpy.data.objects.new('p', me); bpy.context.scene.collection.objects.link(o); add(o, m, False)
+    b = o.modifiers.new('v', 'BEVEL'); b.width = r; b.segments = 4
+    return o
+
+WH = lambda: mat('wh', 'EEF2FA', 0.4)
+GR = lambda: mat('gr', '8B95AD', 0.4)
+DK = lambda: mat('dk', '3A4157', 0.45)
+BL = lambda: mat('bl', '3B9DFF', 0.3, 0.06)
+RD = lambda: mat('rd', 'FF4D4D', 0.3, 0.08)
+GN = lambda: mat('gn', '35D07F', 0.3, 0.06)
+YE = lambda: mat('ye', 'FFC531', 0.35, 0.12)
+OR = lambda: mat('or', 'FF8A3D', 0.35, 0.08)
+PU = lambda: mat('pu', '9B7BFF', 0.3, 0.06)
+
+def speaker_body():
+    box(-.72, 0, .46, .66, WH(), r=.14)
+    prism([(-.6, .34), (.02, .82), (.02, -.82), (-.6, -.34)], WH(), d=.42, r=.1)
+def b_speaker():
+    speaker_body()
+    for r in (.46, .86): tube(arc(.08, 0, r, -48, 48), .09, BL())
+def b_mute():
+    speaker_body()
+    m = RD()
+    tube([(.34, .34), (.98, -.3)], .11, m); tube([(.34, -.3), (.98, .34)], .11, m)
+def b_mic():
+    m = PU()
+    cyl(0, .5, .38, .5, m, axis='z', bev=0); sphere((0, 0, .75), .38, m); sphere((0, 0, .25), .38, m)
+    w = WH()
+    tube(arc(0, .3, .62, 180, 360), .085, w)
+    tube([(0, -.32), (0, -.82)], .085, w); tube([(-.34, -.86), (.34, -.86)], .1, w)
+def battery(level, m):
+    w = GR()
+    box(-.08, .42, 1.9, .14, w, r=.07, d=.5); box(-.08, -.42, 1.9, .14, w, r=.07, d=.5)
+    box(-.96, 0, .14, .96, w, r=.07, d=.5); box(.8, 0, .14, .96, w, r=.07, d=.5)
+    box(1.0, 0, .2, .4, w, r=.08, d=.4)
+    box(-.08, 0, 1.66, .72, DK(), y=.14, d=.14)
+    wd = 1.56 * level
+    box(-.86 + wd / 2, 0, wd, .64, m, y=-.06, d=.3, r=.12)
+def b_battery(): battery(.82, GN())
+def b_batterylow(): battery(.2, RD())
+def b_plug():
+    battery(1.0, GN()); bolt(-.05, .02, 1.55, YE(), y=-.5)
+def b_bell():
+    m = YE()
+    prism([(-.86, -.5), (-.62, -.24), (-.56, .3), (-.34, .66), (0, .78), (.34, .66), (.56, .3), (.62, -.24), (.86, -.5)], m, d=.6, r=.2)
+    box(0, -.54, 1.82, .18, m, r=.09, d=.66)
+    sphere((0, 0, .9), .15, m); sphere((0, 0, -.76), .2, OR())
+def b_alarm():
+    cyl(0, -.08, .82, .42, RD(), bev=.14)
+    cyl(0, -.08, .64, .1, WH(), y=-.22)
+    d = DK()
+    tube([(0, -.08), (0, .32)], .06, d, y=-.33); tube([(0, -.08), (.28, -.22)], .06, d, y=-.33)
+    g = WH()
+    for s in (-1, 1):
+        sphere((s * .66, 0, .74), .3, YE(), (1, .8, 1))
+        tube([(s * .48, -.72), (s * .72, -1.02)], .1, g, y=0)
+def b_camera():
+    box(0, -.1, 2.0, 1.3, DK(), r=.3, d=.6)
+    box(-.34, .66, .7, .28, DK(), r=.1, d=.5)
+    cyl(.02, -.12, .56, .3, GR(), y=-.36); cyl(.02, -.12, .4, .2, BL(), y=-.5, bev=.08)
+    sphere((-.14, -.6, .04), .09, WH())
+    box(.66, .32, .3, .18, YE(), y=-.32, d=.1)
+def b_record():
+    cyl(0, 0, 1.0, .34, WH(), bev=.12); sphere((0, -.16, 0), .6, RD(), (1, .6, 1))
+def arrow_down(m):
+    prism([(-.26, .86), (.26, .86), (.26, .12), (.66, .12), (0, -.54), (-.66, .12), (-.26, .12)], m, d=.4, r=.1)
+def b_download():
+    arrow_down(BL()); box(0, -.86, 1.7, .24, WH(), r=.11)
+def star(cx, cz, r, m, y=0.0):
+    pts = []
+    for i in range(8):
+        a = math.pi / 2 + i * math.pi / 4; rr = r if i % 2 == 0 else r * .34
+        pts.append((cx + rr * math.cos(a), cz + rr * math.sin(a)))
+    prism(pts, m, y=y, d=r * .3, r=r * .07)
+def b_update():
+    star(-.14, -.1, 1.02, YE()); star(.72, .66, .42, PU()); star(.72, -.74, .3, BL())
+def b_tomato():
+    sphere((0, 0, -.1), .9, mat('tm', 'F0453A', 0.25), (1.06, 1, .9))
+    g = GN()
+    for i in range(5):
+        a = math.radians(90 + i * 72)
+        tube([(0, .68), (.46 * math.cos(a), .66 + .2 * math.sin(a))], .085, g, y=-.42)
+    tube([(0, .68), (.1, 1.04)], .08, g, y=-.2)
+def b_note():
+    box(0, 0, 1.5, 1.9, WH(), r=.2, d=.24)
+    m = BL()
+    for i, l in enumerate((1.0, 1.0, .62)):
+        tube([(-.48, .42 - i * .42), (-.48 + l * .96, .42 - i * .42)], .08, m, y=-.16)
+def b_music():
+    m = PU()
+    for x, z in ((-.52, -.6), (.6, -.36)): sphere((x, 0, z), .32, m, (1.2, .8, .9))
+    tube([(-.2, -.58), (-.2, .6)], .085, m, y=0); tube([(.92, -.34), (.92, .84)], .085, m, y=0)
+    prism([(-.28, .66), (1.0, .92), (1.0, .62), (-.28, .36)], m, d=.22, r=.05)
+def b_phone():
+    box(0, 0, 1.16, 2.1, DK(), r=.24, d=.24)
+    box(0, 0, .96, 1.84, BL(), y=-.1, d=.1, r=.12)
+    tube([(0, .42), (0, -.34)], .085, WH(), y=-.22)
+    tube([(-.28, -.06), (0, -.36), (.28, -.06)], .085, WH(), y=-.22)
+def b_gauge():
+    cyl(0, 0, 1.0, .3, DK(), bev=.12)
+    for a0, a1, m in ((140, 220, GN()), (70, 140, YE()), (-40, 70, RD())):
+        tube(arc(0, 0, .7, a0 + 3 if a0 > -40 else a0, a1 - 3), .1, m, y=-.2)
+    tube([(0, -.04), (.34, .36)], .085, WH(), y=-.27); sphere((0, -.27, -.04), .17, WH())
+def b_palette():
+    cyl(0, 0, .98, .3, mat('pl', 'D9B98C', 0.5), bev=.12)
+    for x, z, m in ((-.5, .32, RD()), (-.04, .6, YE()), (.48, .38, GN()), (.6, -.12, BL()), (-.56, -.24, PU())):
+        sphere((x, -.17, z), .19, m, (1, .5, 1))
+    sphere((.08, -.12, -.46), .22, DK(), (1, .4, 1))
+
+names = sys.argv[1:] or ['speaker', 'mute', 'mic', 'battery', 'batterylow', 'plug', 'bell', 'alarm', 'camera', 'record', 'download', 'update', 'tomato', 'note', 'music', 'phone', 'gauge', 'palette']
+for n in names:
+    icon(n, globals()['b_' + n], 192)
+    print('DONE', n, flush=True)
