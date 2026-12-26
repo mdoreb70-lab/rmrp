@@ -143,6 +143,41 @@ def b_palette():
         sphere((x, -.17, z), .19, m, (1, .5, 1))
     sphere((.08, -.12, -.46), .22, DK(), (1, .4, 1))
 
+def b_clipboard():
+    box(0, -.08, 1.56, 1.9, mat('wood', 'D99A5B', 0.55), r=.2, d=.22)
+    box(0, -.18, 1.26, 1.52, WH(), y=-.13, d=.08, r=.08)
+    box(0, .84, .8, .3, GR(), y=-.18, d=.2, r=.1); sphere((0, -.18, 1.04), .16, GR())
+    m = BL()
+    for i, l in enumerate((.86, .86, .52)):
+        tube([(-.42, .2 - i * .36), (-.42 + l, .2 - i * .36)], .07, m, y=-.2)
+def b_box():
+    c = mat('card', 'E0A458', 0.55); c2 = mat('card2', 'C4873F', 0.55)
+    box(0, -.34, 1.7, 1.06, c, r=.1, d=.7)
+    box(0, .22, 1.56, .12, mat('in', '6B4A26', 0.8), y=.06, d=.6, r=.04)
+    box(-.62, .46, .82, .16, c2, y=-.1, d=.5, r=.06, rot=.5); box(.62, .46, .82, .16, c2, y=-.1, d=.5, r=.06, rot=-.5)
+    box(0, -.2, .3, .6, WH(), y=-.34, d=.08, r=.03)
+    box(0, .84, .52, .66, BL(), y=.05, d=.16, r=.09, rot=.14)
+def b_stopwatch():
+    cyl(0, -.14, .88, .4, GR(), bev=.14); cyl(0, -.14, .7, .1, WH(), y=-.21)
+    box(0, .84, .3, .24, GR(), r=.08, d=.3); box(0, 1.0, .5, .16, RD(), r=.07, d=.32)
+    box(.7, .58, .2, .26, GR(), r=.06, d=.26, rot=.8)
+    tube([(0, -.14), (.3, .28)], .065, RD(), y=-.33); sphere((0, -.33, -.14), .11, DK())
+    d = DK()
+    for i in range(4):
+        a = i * math.pi / 2
+        tube([(.5 * math.cos(a), -.14 + .5 * math.sin(a)), (.6 * math.cos(a), -.14 + .6 * math.sin(a))], .035, d, y=-.29)
+def b_globe():
+    sphere((0, 0, 0), .96, mat('sea', '2F8FF0', 0.3, 0.05))
+    g = mat('land', '3FCB7C', 0.5)
+    from mathutils import noise
+    bpy.ops.mesh.primitive_ico_sphere_add(subdivisions=7, radius=.975)
+    o = bpy.context.object
+    import bmesh
+    bm = bmesh.new(); bm.from_mesh(o.data)
+    drop_ = [v for v in bm.verts if noise.fractal(v.co.normalized() * 1.7 + Vector((3.1, 1.2, .4)), 1, 2, 4) < .12]
+    bmesh.ops.delete(bm, geom=drop_, context='VERTS'); bm.to_mesh(o.data); bm.free()
+    add(o, g)
+
 names = sys.argv[1:] or ['speaker', 'mute', 'mic', 'battery', 'batterylow', 'plug', 'bell', 'alarm', 'camera', 'record', 'download', 'update', 'tomato', 'note', 'music', 'phone', 'gauge', 'palette']
 for n in names:
     icon(n, globals()['b_' + n], 192)
