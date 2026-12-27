@@ -178,6 +178,75 @@ def b_globe():
     bmesh.ops.delete(bm, geom=drop_, context='VERTS'); bm.to_mesh(o.data); bm.free()
     add(o, g)
 
+def b_qr():
+    box(0, 0, 1.96, 1.96, WH(), r=.26, d=.24)
+    k = DK()
+    for x, z in ((-.5, .5), (.5, .5), (-.5, -.5)):
+        box(x, z, .64, .64, k, y=-.14, d=.1, r=.08); box(x, z, .36, .36, WH(), y=-.19, d=.08, r=.04); box(x, z, .18, .18, k, y=-.24, d=.08, r=.03)
+    for x, z in ((.3, -.3), (.7, -.3), (.5, -.52), (.3, -.74), (.74, -.74)): box(x, z, .2, .2, BL(), y=-.14, d=.1, r=.04)
+def b_coffee():
+    c = WH()
+    prism([(-.76, .28), (.5, .28), (.38, -.66), (.1, -.84), (-.36, -.84), (-.64, -.66)], c, d=.8, r=.14)
+    tube(arc(.6, -.16, .3, -90, 90), .1, c, y=0)
+    box(-.13, .3, 1.16, .08, mat('cf', '7A4A28', .3), y=-.2, d=.5, r=.03)
+    box(-.1, -.98, 1.66, .14, OR(), r=.06, d=.8)
+    for x in (-.44, .14): tube([(x, .48), (x + .14, .64), (x - .02, .82), (x + .12, 1.0)], .055, GR(), y=0)
+def b_theme():
+    a = mat('t1', 'F4F6FF', .35); k = mat('t2', '2A2F45', .35)
+    def half(sgn, m): prism([(0, 1.0)] + [(sgn * math.sin(math.pi * i / 24), math.cos(math.pi * i / 24)) for i in range(1, 24)] + [(0, -1.0)], m, d=.34, r=.05)
+    half(-1, a); half(1, k)
+    sphere((-.42, -.2, 0), .26, YE(), (1, .5, 1))
+    for x, z, r in ((.36, .34, .09), (.58, -.04, .06), (.3, -.4, .07)): sphere((x, -.2, z), r, a)
+def b_monitor():
+    box(0, .2, 2.04, 1.34, DK(), r=.18, d=.26)
+    box(0, .2, 1.8, 1.1, BL(), y=-.12, d=.1, r=.08)
+    box(0, -.66, .28, .42, GR(), r=.05, d=.2); box(0, -.9, .96, .16, GR(), r=.07, d=.4)
+    tube([(-.62, .5), (-.14, .5)], .07, WH(), y=-.22)
+def b_lock():
+    g = GR()
+    tube([(-.46, -.1), (-.46, .38)] + arc(0, .38, .46, 180, 0, 20) + [(.46, -.1)], .14, g, y=0)
+    box(0, -.4, 1.46, 1.12, YE(), r=.24, d=.5)
+    sphere((0, -.28, -.3), .17, DK(), (1, .5, 1)); box(0, -.52, .13, .3, DK(), y=-.27, d=.08, r=.04)
+def b_wifi():
+    m = BL()
+    for r in (.5, .95, 1.4): tube(arc(0, -.66, r, 45, 135, 20), .12, m, y=0)
+    sphere((0, 0, -.66), .2, m)
+def b_bt():
+    cyl(0, 0, 1.0, .34, BL(), bev=.14)
+    tube([(-.4, .34), (.36, -.34), (0, -.68), (0, .68), (.36, .34), (-.4, -.34)], .085, WH(), y=-.26)
+def b_restart():
+    m = OR()
+    tube(arc(0, 0, .72, 130, 420, 40), .17, m, y=0)
+    a = math.radians(60); px, pz = .72 * math.cos(a), .72 * math.sin(a)
+    tx, tz = -math.sin(a), math.cos(a)
+    nx, nz = math.cos(a), math.sin(a)
+    prism([(px + nx * .38, pz + nz * .38), (px - nx * .38, pz - nz * .38), (px + tx * .52, pz + tz * .52)], m, d=.34, r=.08)
+def b_power():
+    m = RD()
+    tube(arc(0, -.06, .76, 122, 418, 40), .17, m, y=0)
+    tube([(0, .96), (0, .1)], .17, m, y=0)
+def b_shield():
+    prism([(0, 1.02), (.86, .7), (.8, -.1), (.5, -.68), (0, -1.02), (-.5, -.68), (-.8, -.1), (-.86, .7)], GN(), d=.4, r=.16)
+    tube([(-.4, -.02), (-.1, -.34), (.44, .28)], .13, WH(), y=-.3)
+def b_calc():
+    box(0, 0, 1.5, 2.0, DK(), r=.24, d=.34)
+    box(0, .56, 1.16, .46, mat('lcd', 'BFF4E0', .3, .25), y=-.18, d=.08, r=.07)
+    for i in range(3):
+        for j in range(3):
+            box(-.4 + j * .4, .02 - i * .36, .29, .25, OR() if j == 2 else WH(), y=-.2, d=.14, r=.07)
+def b_folder():
+    back = mat('fb', 'E8A52E', .45); front = mat('ff', 'FFC94D', .4)
+    box(-.44, .6, .86, .42, back, y=.1, d=.24, r=.14); box(0, -.04, 1.94, 1.36, back, y=.14, d=.24, r=.18)
+    box(0, .16, 1.62, 1.04, WH(), y=-.04, d=.08, r=.06)
+    box(0, -.26, 1.98, 1.14, front, y=-.18, d=.24, r=.18)
+def b_gear():
+    m = mat('gm', '9AA6C4', .3)
+    cyl(0, 0, .74, .42, m, bev=.09)
+    for i in range(8):
+        a = i * math.pi / 4
+        box(.82 * math.cos(a), .82 * math.sin(a), .34, .34, m, r=.09, d=.4, rot=-a)
+    cyl(0, 0, .34, .1, DK(), y=-.22); sphere((0, -.26, 0), .14, BL(), (1, .6, 1))
+
 names = sys.argv[1:] or ['speaker', 'mute', 'mic', 'battery', 'batterylow', 'plug', 'bell', 'alarm', 'camera', 'record', 'download', 'update', 'tomato', 'note', 'music', 'phone', 'gauge', 'palette']
 for n in names:
     icon(n, globals()['b_' + n], 192)
