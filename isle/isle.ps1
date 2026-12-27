@@ -130,7 +130,7 @@ trap {
 }
 
 $script:selfPath = $PSCommandPath
-$script:appVersion = '0.53.0'
+$script:appVersion = '0.53.1'
 $script:defUpdUrl = 'https://raw.githubusercontent.com/mdoreb70-lab/rmrp/refs/heads/main/isle/version.json'
 $script:updAuto = $false
 $script:updOne = $false
@@ -9851,7 +9851,8 @@ function Set-SetAccent {
   $c = [System.Windows.Media.ColorConverter]::ConvertFromString($hex)
   # на слишком светлом акценте белый бегунок не виден
   if ((0.299 * $c.R + 0.587 * $c.G + 0.114 * $c.B) -gt 200) { $c = [System.Windows.Media.ColorConverter]::ConvertFromString('#7C8CFF') }
-  $script:setWin.Resources['Acc'] = New-Object System.Windows.Media.SolidColorBrush($c)
+  # в словарь ресурсов нужен сам объект: обёртка PSObject роняет окно при показе
+  $script:setWin.Resources['Acc'] = (New-Object System.Windows.Media.SolidColorBrush($c)).PSObject.BaseObject
   $script:segOn = New-Object System.Windows.Media.SolidColorBrush([System.Windows.Media.Color]::FromArgb(120, $c.R, $c.G, $c.B))
   foreach ($b in $script:setNav.Children) {
     $b.Background = if ([string]$b.Tag -eq $script:setPage) { New-Object System.Windows.Media.SolidColorBrush([System.Windows.Media.Color]::FromArgb(56, $c.R, $c.G, $c.B)) } else { [System.Windows.Media.Brushes]::Transparent }
