@@ -247,6 +247,14 @@ def b_gear():
         box(.82 * math.cos(a), .82 * math.sin(a), .34, .34, m, r=.09, d=.4, rot=-a)
     cyl(0, 0, .34, .1, DK(), y=-.22); sphere((0, -.26, 0), .14, BL(), (1, .6, 1))
 
+def b_keyboard():
+    box(0, 0, 2.1, 1.36, DK(), r=.22, d=.3)
+    for i in range(3):
+        for j in range(5):
+            if i == 2 and 0 < j < 4: continue
+            box(-.72 + j * .36, .36 - i * .36, .27, .27, BL() if (i, j) == (0, 0) else WH(), y=-.18, d=.14, r=.07)
+    box(0, -.36, 1.0, .27, WH(), y=-.18, d=.14, r=.07)
+
 names = sys.argv[1:] or ['speaker', 'mute', 'mic', 'battery', 'batterylow', 'plug', 'bell', 'alarm', 'camera', 'record', 'download', 'update', 'tomato', 'note', 'music', 'phone', 'gauge', 'palette']
 for n in names:
     icon(n, globals()['b_' + n], 192)
